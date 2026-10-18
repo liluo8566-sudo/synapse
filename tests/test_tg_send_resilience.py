@@ -8,7 +8,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from telegram.error import RetryAfter
+from telegram.error import NetworkError, RetryAfter, TimedOut
 
 from synapse_core.debounce import InboundBuffer
 from synapse_tg.config import TgConfig, load_config
@@ -81,10 +81,11 @@ def test_retry_after_sleeps_stated_seconds_then_succeeds(tmp_path, no_real_sleep
 
     bot.send_message = send_message  # type: ignore[assignment]
 
-    ok = asyncio.run(
+    outcome = asyncio.run(
         loop._send_text_bubble(bot, {"chat_id": 1, "text": "hi"}, {"chat_id": 1, "text": "hi"})
     )
-    assert ok is not None
+    assert outcome.message is not None
+    assert not outcome.transient
     assert calls["n"] == 2
     # slept exactly retry_after + margin
     assert no_real_sleep == [7 + 0.5]
@@ -99,10 +100,14 @@ def test_retry_after_over_cap_fails_immediately(tmp_path, no_real_sleep):
 
     bot.send_message = send_message  # type: ignore[assignment]
 
-    ok = asyncio.run(
+    outcome = asyncio.run(
         loop._send_text_bubble(bot, {"chat_id": 1, "text": "hi"}, {"chat_id": 1, "text": "hi"})
     )
-    assert ok is None
+    # Exhausted RetryAfter is transient — the outbox retries it later instead
+    # of dropping it, waiting at least the RetryAfter hint.
+    assert outcome.message is None
+    assert outcome.transient
+    assert outcome.retry_after == 120.0
     assert no_real_sleep == []  # never waited
 
 
@@ -115,11 +120,12 @@ def test_fallback_raise_is_caught_returns_false(tmp_path):
 
     bot.send_message = send_message  # type: ignore[assignment]
 
-    # Must NOT raise; returns None.
-    ok = asyncio.run(
+    # Must NOT raise; returns a permanent (non-transient) failure.
+    outcome = asyncio.run(
         loop._send_text_bubble(bot, {"chat_id": 1, "text": "hi"}, {"chat_id": 1, "text": "hi"})
     )
-    assert ok is None
+    assert outcome.message is None
+    assert not outcome.transient
 
 
 def test_fallback_recovers_when_primary_fails(tmp_path):
@@ -136,15 +142,55 @@ def test_fallback_recovers_when_primary_fails(tmp_path):
 
     bot.send_message = send_message  # type: ignore[assignment]
 
-    ok = asyncio.run(
+    outcome = asyncio.run(
         loop._send_text_bubble(
             bot,
             {"chat_id": 1, "text": "<b>hi", "parse_mode": "HTML"},
             {"chat_id": 1, "text": "hi"},
         )
     )
-    assert ok is not None
+    assert outcome.message is not None
     assert bot.sent == [{"chat_id": 1, "text": "hi"}]
+
+
+def test_network_error_is_transient_skips_fallback(tmp_path):
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+    calls = {"n": 0}
+
+    async def send_message(**kwargs):
+        calls["n"] += 1
+        raise NetworkError("httpx.ConnectError: boom")
+
+    bot.send_message = send_message  # type: ignore[assignment]
+
+    outcome = asyncio.run(
+        loop._send_text_bubble(bot, {"chat_id": 1, "text": "hi"}, {"chat_id": 1, "text": "hi"})
+    )
+    assert outcome.message is None
+    assert outcome.transient
+    # The plain-text fallback never ran — it only helps a BadRequest, not a
+    # dead network — so send_message was attempted exactly once.
+    assert calls["n"] == 1
+
+
+def test_timed_out_is_transient_skips_fallback(tmp_path):
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+    calls = {"n": 0}
+
+    async def send_message(**kwargs):
+        calls["n"] += 1
+        raise TimedOut()
+
+    bot.send_message = send_message  # type: ignore[assignment]
+
+    outcome = asyncio.run(
+        loop._send_text_bubble(bot, {"chat_id": 1, "text": "hi"}, {"chat_id": 1, "text": "hi"})
+    )
+    assert outcome.message is None
+    assert outcome.transient
+    assert calls["n"] == 1
 
 
 # --- media --------------------------------------------------------------

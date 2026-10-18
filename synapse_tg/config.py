@@ -64,6 +64,14 @@ class TgConfig:
     send_retry_max: int = 2
     retry_after_cap_sec: float = 60.0
 
+    # Outbox (queued bubbles surviving a transient send failure). Backoff on
+    # a stuck drain: base_sec * 2**(failures-1), capped at cap_sec. Caps
+    # bound the on-disk backlog: age in seconds, count in items.
+    outbox_retry_base_sec: float = 10.0
+    outbox_retry_cap_sec: float = 60.0
+    outbox_max_age_sec: float = 86400.0
+    outbox_max_items: int = 300
+
     # HTTPX transport timeouts (seconds) for the PTB Bot. get_updates uses a
     # separate request whose read timeout must stay above the long-poll timeout.
     http_connect_timeout_s: float = 10.0
@@ -458,10 +466,16 @@ def load_config(path: Path | None = None) -> TgConfig:
             ("http_read_timeout_s", "http_read_timeout_s"),
             ("http_write_timeout_s", "http_write_timeout_s"),
             ("http_pool_timeout_s", "http_pool_timeout_s"),
+            ("outbox_retry_base_sec", "outbox_retry_base_sec"),
+            ("outbox_retry_cap_sec", "outbox_retry_cap_sec"),
+            ("outbox_max_age_sec", "outbox_max_age_sec"),
         ):
             v = send.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
                 setattr(cfg, attr, float(v))
+        omi = send.get("outbox_max_items")
+        if isinstance(omi, int) and not isinstance(omi, bool) and omi > 0:
+            cfg.outbox_max_items = omi
 
     if isinstance(provider.get("cc_projects_dir"), str):
         cfg.cc_projects_dir = provider["cc_projects_dir"]

@@ -142,6 +142,15 @@ http_connect_timeout_s = 10.0
 http_read_timeout_s = 30.0
 http_write_timeout_s = 30.0
 http_pool_timeout_s = 10.0
+# (tg) Outbox: a bubble that hit a transient network error (not BadRequest)
+# is queued to <data_dir>/outbox.json and retried instead of dropped. Backoff
+# between drain attempts is base_sec * 2**(failures-1), capped at cap_sec.
+outbox_retry_base_sec = 10.0
+outbox_retry_cap_sec = 60.0
+# (tg) Outbox caps: drop items older than this (seconds) or past this count
+# (oldest first) so a long outage can't grow the backlog without bound.
+outbox_max_age_sec = 86400.0
+outbox_max_items = 300
 
 # ── Shared ────────────────────────────────────────────
 [provider]

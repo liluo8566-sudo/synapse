@@ -395,6 +395,7 @@ def main() -> int:
         )
     )
     app.job_queue.run_repeating(loop.check_flush, interval=0.5, first=0.5)
+    app.job_queue.run_repeating(loop.drain_outbox, interval=5, first=5)
     app.job_queue.run_repeating(loop.check_heartbeat, interval=15, first=10)
     app.job_queue.run_repeating(loop.check_qidu_signal, interval=cfg.qidu_signal_poll_interval, first=5)
 
