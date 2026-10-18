@@ -112,12 +112,16 @@ class Outbox:
         """Unique chat_id of every item still queued."""
         return {item["chat_id"] for item in self._items}
 
-    def enqueue_batch(self, items: list[dict]) -> None:
+    def enqueue_batch(self, items: list[dict]) -> bool:
         """Append multiple items at the tail in one go: one shared
         queued_at, one cap sweep, one persist. Each item needs chat_id,
-        bubble, reply_to; effect_id/seq default to None when absent."""
+        bubble, reply_to; effect_id/seq default to None when absent.
+
+        Returns whether the persist succeeded. The caller (_deliver_reply)
+        must not treat a batch as durable — i.e. must not clear the inflight
+        marker — when this is False; the items stay in memory either way."""
         if not items:
-            return
+            return True
         now = self._clock()
         for item in items:
             entry = dict(item)
@@ -127,14 +131,14 @@ class Outbox:
             entry["queued_at"] = now
             self._items.append(entry)
         self.enforce_caps(now)
-        self._save()
+        return self._save()
 
     def enqueue(
         self, chat_id: int, bubble: dict, reply_to: int | None,
         *, effect_id: str | None = None, seq: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Convenience single-item wrapper around enqueue_batch."""
-        self.enqueue_batch([
+        return self.enqueue_batch([
             {"chat_id": chat_id, "bubble": bubble, "reply_to": reply_to,
              "effect_id": effect_id, "seq": seq}
         ])
@@ -206,9 +210,11 @@ class Outbox:
             items.append(item)
         return items
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Persist self._items atomically. Returns whether it succeeded."""
         try:
             _atomic_write(self._path, json.dumps(self._items, ensure_ascii=False))
+            return True
         except OSError as e:
             logger.warning("outbox save failed (%s); on-disk outbox is now stale", e)
             if self._alerts is not None:
@@ -219,3 +225,4 @@ class Outbox:
                     )
                 except Exception as e2:
                     logger.warning("alerts.write failed: %s", e2)
+            return False

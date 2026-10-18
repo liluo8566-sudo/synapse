@@ -412,6 +412,31 @@ def test_on_durable_runs_after_persist_before_first_send(tmp_path):
     assert order == ["durable", "sent"]
 
 
+def test_persist_failure_skips_on_durable_but_still_delivers_live(tmp_path, monkeypatch):
+    """Disk full + on_durable called anyway would clear the inflight marker
+    for a reply that was never made durable — a crash right after would
+    lose it with no transcript fallback. on_durable must only fire when the
+    batch actually reached disk; delivery itself still proceeds from the
+    in-memory copy."""
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+
+    def boom(_path, _data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("synapse_tg.outbox._atomic_write", boom)
+
+    calls = {"n": 0}
+
+    def on_durable() -> None:
+        calls["n"] += 1
+
+    asyncio.run(loop._deliver_reply(bot, 777, "hello", "", on_durable=on_durable))
+
+    assert calls["n"] == 0  # persist failed — never called
+    assert [m["text"] for m in bot.sent] == ["hello"]  # still delivered from memory
+
+
 def test_unsolicited_delivery_leaves_inflight_marker_set(tmp_path):
     """_stream_response / the idle listener deliver unsolicited turns with
     no on_durable — they must never clear the solicited turn's own marker."""
@@ -427,40 +452,60 @@ def test_unsolicited_delivery_leaves_inflight_marker_set(tmp_path):
     assert loop._state.inflight["chat_id"] == 777
 
 
-def test_send_stub_raising_mid_drain_leaves_rest_on_disk_for_fresh_loop(tmp_path, monkeypatch):
-    """A hard crash (not a classified network error) mid-drain must not lose
-    the un-sent remainder — it stays durable on disk for the next boot."""
-    loop1 = _loop(tmp_path)
-    bot1 = FakeBot()
-    orig_send_bubble = loop1._send_bubble
+def test_bookkeeping_exception_after_success_still_pops_once_sends_once(tmp_path, monkeypatch):
+    """A bug in post-send bookkeeping (_record_sent et al) must not turn an
+    already-successful send into a retry — the bubble is popped once and
+    never sent twice across several job ticks."""
+    loop = _loop(tmp_path)
+    loop._outbox.enqueue(777, {"kind": "text", "text": "q1"}, None)
+    bot = FakeBot()
+    loop._bot = bot
+
+    def boom_record_sent(*_a, **_k):
+        raise RuntimeError("bookkeeping bug")
+
+    monkeypatch.setattr(loop, "_record_sent", boom_record_sent)
+
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+
+    assert [m["text"] for m in bot.sent] == ["q1"]
+    assert len(loop._outbox) == 0
+
+
+def test_send_bubble_raising_drops_poison_item_and_continues(tmp_path, monkeypatch):
+    """An unexpected exception from _send_bubble itself (we can't tell
+    whether Telegram already accepted it) must not retry forever or kill
+    the job — the poisoned item is dropped with an alert and the next item
+    still goes out."""
+    alerts = RecordingAlerts()
+    loop = _loop(tmp_path, alerts=alerts)
+    loop._outbox.enqueue(777, {"kind": "text", "text": "poison"}, None)
+    loop._outbox.enqueue(777, {"kind": "text", "text": "ok"}, None)
+    bot = FakeBot()
+    loop._bot = bot
+
+    orig_send_bubble = loop._send_bubble
     calls = {"n": 0}
 
-    async def crashing_send_bubble(bot, chat_id, bubble, reply_to, effect_id, *, seq=None):
+    async def flaky_send_bubble(bot_, chat_id, bubble, reply_to, effect_id, *, seq=None):
         calls["n"] += 1
-        if calls["n"] == 2:
-            raise RuntimeError("simulated crash")
-        return await orig_send_bubble(bot, chat_id, bubble, reply_to, effect_id, seq=seq)
+        if calls["n"] == 1:
+            raise OSError("disk error opening media file")
+        return await orig_send_bubble(bot_, chat_id, bubble, reply_to, effect_id, seq=seq)
 
-    monkeypatch.setattr(loop1, "_send_bubble", crashing_send_bubble)
+    monkeypatch.setattr(loop, "_send_bubble", flaky_send_bubble)
 
-    with pytest.raises(RuntimeError):
-        asyncio.run(
-            loop1._deliver_reply(bot1, 777, "bubble one\n\nbubble two\n\nbubble three", "")
-        )
+    # Must not raise out of the job.
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
 
-    # bubble one was already sent + popped + persisted before the crash.
-    assert [m["text"] for m in bot1.sent] == ["bubble one"]
-    remaining = json.loads((tmp_path / "tg-data" / "outbox.json").read_text())
-    assert [d["bubble"]["text"] for d in remaining] == ["bubble two", "bubble three"]
-
-    # A fresh loop pointed at the same data_dir loads and drains the rest.
-    loop2 = _loop(tmp_path)
-    bot2 = FakeBot()
-    loop2._bot = bot2
-    asyncio.run(loop2.drain_outbox(Ctx(bot2)))
-
-    assert [m["text"] for m in bot2.sent] == ["bubble two", "bubble three"]
-    assert len(loop2._outbox) == 0
+    assert [m["text"] for m in bot.sent] == ["ok"]
+    assert len(loop._outbox) == 0
+    drops = [a for a in alerts.written if a["kind"] == "tg_outbox_dropped"]
+    assert len(drops) == 1
+    assert "unexpected error" in drops[0]["message"]
+    assert "OSError" in drops[0]["message"]
 
 
 def test_permanent_text_failure_drops_and_continues_to_next_bubble(tmp_path):

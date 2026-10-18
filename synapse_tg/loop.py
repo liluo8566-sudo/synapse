@@ -68,6 +68,12 @@ _MAX_CONSECUTIVE_DEATHS = 3
 _FLUSH_INTERVAL_SEC = 0.5
 # Extra seconds added on top of a 429 RetryAfter before retrying the send.
 _RETRY_AFTER_MARGIN_SEC = 0.5
+# Outbox drain: an item queued less than this long before the drain started
+# is "immediate" (the usual case — enqueued and sent in the same call), not
+# "late" — avoids an "outbox drained ... delivered late" log on every normal
+# reply just because drain_started_at is read a few microseconds after
+# queued_at.
+_OUTBOX_LATE_SEC = 5.0
 # _deliver_reply's trigger_msg_id sentinel: this flush's batch had no new
 # user message (e.g. only a reaction event) — a bare <react> has no default
 # target. Distinct from trigger_msg_id=None (caller didn't specify one;
@@ -1631,7 +1637,7 @@ class TgLoop:
             if sent is not None:
                 cid = send_kwargs.get("chat_id")
                 if cid is not None:
-                    self._last_outbound[cid] = time.monotonic()
+                    self._mark_outbound(cid)
             return SendOutcome(sent)
         except RetryAfter as e:
             wait = float(getattr(e, "retry_after", 0)) or 0.0
@@ -1650,7 +1656,7 @@ class TgLoop:
                     if sent is not None:
                         cid = retry_kwargs.get("chat_id")
                         if cid is not None:
-                            self._last_outbound[cid] = time.monotonic()
+                            self._mark_outbound(cid)
                     return SendOutcome(sent)
                 except RetryAfter as e2:
                     wait = float(getattr(e2, "retry_after", 0)) or 0.0
@@ -1682,7 +1688,7 @@ class TgLoop:
             if sent is not None:
                 cid = fallback_kwargs.get("chat_id")
                 if cid is not None:
-                    self._last_outbound[cid] = time.monotonic()
+                    self._mark_outbound(cid)
             return SendOutcome(sent)
         except Exception as e:
             logger.warning("plain-text fallback send also failed: %s", e)
@@ -1695,6 +1701,32 @@ class TgLoop:
         self._sent_msgs[message_id] = reactions.outbound_sent_summary(kind, text, seq=seq)
         if len(self._sent_msgs) > 300:
             self._sent_msgs.popitem(last=False)
+
+    def _record_sent_safe(
+        self, message_id: int, kind: str, text: str = "", *, seq: int | None = None
+    ) -> None:
+        """_record_sent, but a bookkeeping bug must never turn an already
+        successful send into a dropped/duplicated one — log and swallow."""
+        try:
+            self._record_sent(message_id, kind, text, seq=seq)
+        except Exception as e:
+            logger.warning("post-send bookkeeping failed (%s): %s", kind, e)
+
+    def _record_voice_sent_safe(self, sent: Message, voice_text: str) -> None:
+        try:
+            self._record_sent(sent.message_id, "voice", voice_text)
+            voice_ledger.record(self._voice_ledger_path, sent, voice_text)
+        except Exception as e:
+            logger.warning("post-send bookkeeping failed (voice): %s", e)
+
+    def _mark_outbound(self, cid: int) -> None:
+        """Afterglow timestamp for the mention gate. Same crash-proofing as
+        _record_sent_safe — a bookkeeping bug must not retry an already
+        delivered bubble."""
+        try:
+            self._last_outbound[cid] = time.monotonic()
+        except Exception as e:
+            logger.warning("_last_outbound bookkeeping failed: %s", e)
 
     async def _send_bubble(
         self,
@@ -1730,7 +1762,7 @@ class TgLoop:
                 send_kwargs["message_effect_id"] = effect_id
             outcome = await self._send_text_bubble(bot, send_kwargs, fallback_kwargs)
             if outcome.message is not None:
-                self._record_sent(outcome.message.message_id, "text", bubble["text"])
+                self._record_sent_safe(outcome.message.message_id, "text", bubble["text"])
             return outcome
 
         if kind == "voice":
@@ -1773,8 +1805,7 @@ class TgLoop:
                     except OSError:
                         pass
                 if sent is not None:
-                    self._record_sent(sent.message_id, "voice", voice_text)
-                    voice_ledger.record(self._voice_ledger_path, sent, voice_text)
+                    self._record_voice_sent_safe(sent, voice_text)
                 return SendOutcome(sent)
             send_kwargs = dict(chat_id=chat_id, text=voice_text)
             fallback_kwargs = dict(chat_id=chat_id, text=voice_text)
@@ -1785,7 +1816,7 @@ class TgLoop:
                 send_kwargs["message_effect_id"] = effect_id
             outcome = await self._send_text_bubble(bot, send_kwargs, fallback_kwargs)
             if outcome.message is not None:
-                self._record_sent(outcome.message.message_id, "voice", voice_text)
+                self._record_sent_safe(outcome.message.message_id, "voice", voice_text)
             return outcome
 
         # media: image / gif / video / file / sticker
@@ -1805,7 +1836,7 @@ class TgLoop:
         except (NetworkError, TimedOut):
             return SendOutcome(None, transient=True)
         if sent is not None:
-            self._record_sent(sent.message_id, kind, os.path.basename(bubble["path"]), seq=seq)
+            self._record_sent_safe(sent.message_id, kind, os.path.basename(bubble["path"]), seq=seq)
         return SendOutcome(sent)
 
     async def _apply_reactions(
@@ -2198,14 +2229,38 @@ class TgLoop:
             item = self._outbox.peek()
             if item is None:
                 break
-            outcome = await self._send_bubble(
-                bot, item["chat_id"], item["bubble"], item["reply_to"],
-                item.get("effect_id"), seq=item.get("seq"),
-            )
+            try:
+                outcome = await self._send_bubble(
+                    bot, item["chat_id"], item["bubble"], item["reply_to"],
+                    item.get("effect_id"), seq=item.get("seq"),
+                )
+            except asyncio.CancelledError:
+                raise  # shutdown — must not be swallowed as a poison pill
+            except Exception as e:
+                # Unknown failure — we can't tell whether Telegram already
+                # accepted it. Retrying risks an endless duplicate-send loop
+                # (the 5s job would hit the same bug every tick); dropping is
+                # bounded. Pop silently (Outbox doesn't know why) and alert
+                # here instead.
+                kind = item["bubble"].get("kind", "?")
+                logger.exception(
+                    "outbox: unexpected error sending queued %s bubble — dropping", kind,
+                )
+                self._outbox.pop_sent()
+                if self._alerts is not None:
+                    try:
+                        self._alerts.write(
+                            "warn", "tg_outbox_dropped",
+                            f"dropped queued {kind} bubble: unexpected error: {type(e).__name__}",
+                            source="drain_outbox", fingerprint="tg.outbox_dropped",
+                        )
+                    except Exception as ae:
+                        logger.warning("alerts.write failed: %s", ae)
+                continue
             if outcome.message is not None:
                 self._outbox.pop_sent()
                 delivered += 1
-                if item["queued_at"] < drain_started_at:
+                if drain_started_at - item["queued_at"] > _OUTBOX_LATE_SEC:
                     late_delivered = True
                     if oldest_late_queued_at is None or item["queued_at"] < oldest_late_queued_at:
                         oldest_late_queued_at = item["queued_at"]
@@ -2402,11 +2457,19 @@ class TgLoop:
                     "effect_id": effect_id if idx == 0 else None,
                     "seq": seq,
                 })
-            self._outbox.enqueue_batch(items)
+            persisted = self._outbox.enqueue_batch(items)
             if backlog:
                 self._outbox_note_chats.add(chat_id)
 
-            if on_durable is not None:
+            if not persisted:
+                # Disk full/unwritable: the batch is only in memory. Do NOT
+                # clear the inflight marker — if we crash before actually
+                # delivering, boot recovery must still have a reason to try
+                # the transcript fallback. Keep going and deliver from
+                # memory; the caller's own _clear_inflight() after this
+                # returns normally still fires, as before this feature.
+                logger.warning("outbox persist failed — keeping inflight marker")
+            elif on_durable is not None:
                 on_durable()
 
             if backlog:
