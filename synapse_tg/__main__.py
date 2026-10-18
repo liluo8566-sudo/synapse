@@ -309,10 +309,18 @@ def main() -> int:
                     session_id=sid,
                     since_ts=ts,
                 )
+
+        def _clear_marker() -> None:
+            state.inflight = None
+            loop._persist_state()
+
         if recovered:
             logger.info("boot_recovery: transcript recovered (%d chars), delivering", len(recovered))
             try:
-                await loop._deliver_reply(bot, chat_id, recovered, "")
+                # on_durable clears the marker as soon as the recovered text
+                # is durably enqueued — a second crash mid-drain must not
+                # re-trigger this same transcript recovery.
+                await loop._deliver_reply(bot, chat_id, recovered, "", on_durable=_clear_marker)
             except Exception as e:
                 logger.warning("boot_recovery: deliver failed: %s", e)
         else:
@@ -329,9 +337,9 @@ def main() -> int:
                     )
                 except Exception as e:
                     logger.warning("boot_recovery: notice send failed: %s", e)
-        # Clear the marker regardless of outcome.
-        state.inflight = None
-        loop._persist_state()
+        # Clear the marker regardless of outcome (idempotent — on_durable
+        # above may already have cleared it).
+        _clear_marker()
 
     async def _post_init(application) -> None:
         # Bridge-initiated rounds (shell note, unsolicited turn) must ship

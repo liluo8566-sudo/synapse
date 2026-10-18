@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 
 if TYPE_CHECKING:
     from telegram import Bot, Message
@@ -46,9 +46,10 @@ async def send_media(
     retry_after_cap_sec: float = 60.0,
     spoiler: bool = False,
     effect_id: str | None = None,
+    raise_transient: bool = False,
 ) -> Message | None:
     """Send one media bubble. Returns the sent Message on success, None on
-    failure.
+    a permanent failure (missing file, BadRequest, unknown error).
 
     A None return lets the caller log and continue with remaining bubbles;
     media loss should not kill the text flow.
@@ -58,6 +59,10 @@ async def send_media(
     `effect_id`: Bot API message_effect_id, private chats only (caller's
     concern); a BadRequest with it set is retried once without it so a bad
     effect never loses the bubble.
+    `raise_transient`: when True, a NetworkError/TimedOut (not BadRequest)
+    or a RetryAfter the in-line retry gave up on is RE-RAISED instead of
+    swallowed to None, so the caller (synapse_tg.loop._send_bubble) can
+    queue it in the outbox instead of dropping it.
     """
     src = Path(path)
     if not src.exists():
@@ -112,6 +117,8 @@ async def send_media(
             except RetryAfter as e:
                 wait = float(getattr(e, "retry_after", 0)) or 0.0
                 if wait > retry_after_cap_sec or i == attempts - 1:
+                    if raise_transient:
+                        raise
                     logger.error(
                         "send_media: RetryAfter %.1fs sending %s (%s); giving up", wait, path, kind
                     )
@@ -129,12 +136,31 @@ async def send_media(
             retry_kwargs = {k: v for k, v in kwargs.items() if k != "message_effect_id"}
             try:
                 return await _attempt(retry_kwargs)
+            except BadRequest as e2:
+                logger.error(
+                    "send_media: TG API error sending %s (%s) after dropping effect: %s",
+                    path, kind, e2,
+                )
+                return None
+            except (NetworkError, TimedOut, RetryAfter) as e2:
+                if raise_transient:
+                    raise
+                logger.error(
+                    "send_media: TG API error sending %s (%s) after dropping effect: %s",
+                    path, kind, e2,
+                )
+                return None
             except Exception as e2:
                 logger.error(
                     "send_media: TG API error sending %s (%s) after dropping effect: %s",
                     path, kind, e2,
                 )
                 return None
+        logger.error("send_media: TG API error sending %s (%s): %s", path, kind, e)
+        return None
+    except (NetworkError, TimedOut, RetryAfter) as e:
+        if raise_transient:
+            raise
         logger.error("send_media: TG API error sending %s (%s): %s", path, kind, e)
         return None
     except Exception as e:

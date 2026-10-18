@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import types
 from pathlib import Path
 
@@ -15,8 +16,10 @@ import pytest
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from synapse_core.debounce import InboundBuffer
+from synapse_core.providers.errors import ProviderDeadError
 from synapse_tg.config import TgConfig
 from synapse_tg.loop import _OUTBOX_MODEL_NOTE, TgLoop
+from synapse_tg.outbox import Outbox
 
 
 class FakeClock:
@@ -367,3 +370,411 @@ def test_queued_media_and_voice_resend_via_normal_paths_on_drain(tmp_path):
     assert bot.media and bot.media[0][0] == "photo"
     assert bot.media[0][1]["chat_id"] == 777
     assert bot.sent and bot.sent[0]["text"] == "spoken bit"
+
+
+# --- single-path: enqueue-then-send is the only delivery path -------------
+
+
+def test_live_success_leaves_outbox_json_empty(tmp_path):
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+
+    asyncio.run(loop._deliver_reply(bot, 777, "hello", ""))
+
+    assert [m["text"] for m in bot.sent] == ["hello"]
+    assert len(loop._outbox) == 0
+    data = json.loads((tmp_path / "tg-data" / "outbox.json").read_text())
+    assert data == []
+
+
+def test_on_durable_runs_after_persist_before_first_send(tmp_path):
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+    outbox_path = tmp_path / "tg-data" / "outbox.json"
+    order: list[str] = []
+
+    def on_durable() -> None:
+        order.append("durable")
+        # the batch must already be durably on disk by the time this fires.
+        data = json.loads(outbox_path.read_text())
+        assert [d["bubble"]["text"] for d in data] == ["hello"]
+
+    orig_send = bot.send_message
+
+    async def spy_send(**kwargs):
+        order.append("sent")
+        return await orig_send(**kwargs)
+
+    bot.send_message = spy_send
+
+    asyncio.run(loop._deliver_reply(bot, 777, "hello", "", on_durable=on_durable))
+
+    assert order == ["durable", "sent"]
+
+
+def test_unsolicited_delivery_leaves_inflight_marker_set(tmp_path):
+    """_stream_response / the idle listener deliver unsolicited turns with
+    no on_durable — they must never clear the solicited turn's own marker."""
+    loop = _loop(tmp_path)
+    loop._state.inflight = {
+        "chat_id": 777, "body_preview": "solicited turn", "ts": 1000.0, "session_id": "sid",
+    }
+    bot = FakeBot()
+
+    asyncio.run(loop._deliver_reply(bot, 777, "unsolicited background reply", ""))
+
+    assert loop._state.inflight is not None
+    assert loop._state.inflight["chat_id"] == 777
+
+
+def test_send_stub_raising_mid_drain_leaves_rest_on_disk_for_fresh_loop(tmp_path, monkeypatch):
+    """A hard crash (not a classified network error) mid-drain must not lose
+    the un-sent remainder — it stays durable on disk for the next boot."""
+    loop1 = _loop(tmp_path)
+    bot1 = FakeBot()
+    orig_send_bubble = loop1._send_bubble
+    calls = {"n": 0}
+
+    async def crashing_send_bubble(bot, chat_id, bubble, reply_to, effect_id, *, seq=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated crash")
+        return await orig_send_bubble(bot, chat_id, bubble, reply_to, effect_id, seq=seq)
+
+    monkeypatch.setattr(loop1, "_send_bubble", crashing_send_bubble)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            loop1._deliver_reply(bot1, 777, "bubble one\n\nbubble two\n\nbubble three", "")
+        )
+
+    # bubble one was already sent + popped + persisted before the crash.
+    assert [m["text"] for m in bot1.sent] == ["bubble one"]
+    remaining = json.loads((tmp_path / "tg-data" / "outbox.json").read_text())
+    assert [d["bubble"]["text"] for d in remaining] == ["bubble two", "bubble three"]
+
+    # A fresh loop pointed at the same data_dir loads and drains the rest.
+    loop2 = _loop(tmp_path)
+    bot2 = FakeBot()
+    loop2._bot = bot2
+    asyncio.run(loop2.drain_outbox(Ctx(bot2)))
+
+    assert [m["text"] for m in bot2.sent] == ["bubble two", "bubble three"]
+    assert len(loop2._outbox) == 0
+
+
+def test_permanent_text_failure_drops_and_continues_to_next_bubble(tmp_path):
+    alerts = RecordingAlerts()
+    loop = _loop(tmp_path, alerts=alerts)
+    bot = FakeBot()
+    # bubble one's primary (parse_mode) AND plain-text fallback both raise
+    # BadRequest -> permanent; bubble two is left alone -> succeeds.
+    bot.fail_at = {0: BadRequest("boom"), 1: BadRequest("boom")}
+
+    asyncio.run(loop._deliver_reply(bot, 777, "bubble one\n\nbubble two", ""))
+
+    assert [m["text"] for m in bot.sent] == ["bubble two"]
+    rejects = [a for a in alerts.written if a["kind"] == "tg_send_rejected"]
+    assert len(rejects) == 1
+    assert len(loop._outbox) == 0
+
+
+def test_effect_id_and_seq_survive_in_the_outbox(tmp_path, monkeypatch):
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+    bot.fail_at = {i: NetworkError("down") for i in range(10)}  # nothing drains
+    monkeypatch.setattr(
+        "synapse_tg.loop.split_for_tg_typed",
+        lambda text: [
+            {"kind": "text", "text": "hello"},
+            {"kind": "image", "path": "/a.png"},
+            {"kind": "image", "path": "/b.png"},
+        ],
+    )
+
+    asyncio.run(loop._deliver_reply(bot, 777, "<effect>\U0001f525</effect>placeholder", ""))
+
+    items = loop._outbox._items
+    assert items[0]["effect_id"] == "5104841245755180586"  # 🔥, first bubble only
+    assert items[1]["effect_id"] is None
+    assert items[2]["effect_id"] is None
+    assert items[0]["seq"] is None  # text never gets a seq
+    assert items[1]["seq"] == 1
+    assert items[2]["seq"] == 2
+
+
+def test_media_transient_failure_stays_queued(tmp_path):
+    loop = _loop(tmp_path)
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"x")
+    loop._outbox.enqueue(777, {"kind": "image", "path": str(img)}, None)
+    bot = FakeBot()
+
+    async def send_photo(**kwargs):
+        raise NetworkError("boom")
+
+    bot.send_photo = send_photo
+
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+
+    assert len(loop._outbox) == 1  # still queued, not dropped
+    assert loop._outbox_failures == 1
+
+
+def test_media_missing_file_is_dropped_not_retried(tmp_path):
+    alerts = RecordingAlerts()
+    loop = _loop(tmp_path, alerts=alerts)
+    loop._outbox.enqueue(777, {"kind": "image", "path": "/no/such/file.png"}, None)
+    bot = FakeBot()
+
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+
+    assert len(loop._outbox) == 0  # dropped, not retried forever
+    # media drop is logged, not alerted — today's semantics preserved.
+    assert not [a for a in alerts.written if a["kind"] == "tg_send_rejected"]
+    assert not [a for a in alerts.written if a["kind"] == "tg_outbox_dropped"]
+
+
+def test_voice_probe_transient_skips_synthesis(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, tts_enabled=True, tts_api_key="k", tts_voice_id="v")
+    synth_calls = {"n": 0}
+
+    async def fake_synth(text, cfg):
+        synth_calls["n"] += 1
+        return "/tmp/should-not-be-used.mp3"
+
+    monkeypatch.setattr("synapse_tg.loop._tts.synthesize", fake_synth)
+
+    class ProbeFailBot:
+        async def send_chat_action(self, **kwargs):
+            raise NetworkError("boom")
+
+    outcome = asyncio.run(
+        loop._send_bubble(ProbeFailBot(), 777, {"kind": "voice", "text": "hi"}, None, None)
+    )
+
+    assert outcome.message is None
+    assert outcome.transient
+    assert synth_calls["n"] == 0  # TTS never attempted — paid synth cost saved
+
+
+def test_voice_probe_ok_send_transient_queues(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, tts_enabled=True, tts_api_key="k", tts_voice_id="v")
+    audio_path = tmp_path / "voice.mp3"
+    audio_path.write_bytes(b"x")
+
+    async def fake_synth(text, cfg):
+        return str(audio_path)
+
+    monkeypatch.setattr("synapse_tg.loop._tts.synthesize", fake_synth)
+
+    class ProbeOkSendTransientBot:
+        async def send_chat_action(self, **kwargs):
+            return None
+
+        async def send_voice(self, **kwargs):
+            raise NetworkError("boom")
+
+    outcome = asyncio.run(
+        loop._send_bubble(
+            ProbeOkSendTransientBot(), 777, {"kind": "voice", "text": "hi"}, None, None
+        )
+    )
+
+    assert outcome.message is None
+    assert outcome.transient
+
+
+def test_thinking_skipped_behind_backlog_then_drains_before_new_thinking(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="synapse_tg.loop")
+    loop = _loop(tmp_path)
+    loop._state.thinking_on = True
+    loop._outbox.enqueue(777, {"kind": "text", "text": "old backlog"}, None)
+    bot = FakeBot()
+    bot.fail_at = {i: NetworkError("down") for i in range(10)}
+
+    asyncio.run(loop._deliver_reply(bot, 777, "new text", "some thinking"))
+
+    # Backlog survived -> nothing sent live, thinking explicitly skipped.
+    assert bot.sent == []
+    assert any("thinking skipped: outbox backlog" in r.message for r in caplog.records)
+
+    # Network recovers: the old backlog (both "old backlog" AND "new text",
+    # queued behind it in the first call) drains BEFORE anything new — a
+    # fresh thinking bubble never lands ahead of it.
+    bot2 = FakeBot()
+    asyncio.run(loop._deliver_reply(bot2, 777, "second text", "more thinking"))
+
+    assert len(bot2.sent) == 4
+    assert bot2.sent[0]["text"] == "old backlog"
+    assert bot2.sent[1]["text"] == "new text"
+    assert "more thinking" in bot2.sent[2]["text"]
+    assert bot2.sent[3]["text"] == "second text"
+
+
+class _NoopTyping:
+    """TypingAction stub: the real one leaks its background task across a
+    retry (`.start()` called again before `.stop()` on the first attempt's
+    task — a pre-existing bug, not this feature's concern); tests that drive
+    a provider-dead-then-recovers retry via check_flush must not use the
+    real one or asyncio.run() hangs waiting on the orphaned task."""
+
+    def __init__(self, *_a, **_k) -> None:
+        pass
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    running = False
+
+
+def test_model_note_absent_from_preview_present_in_send_reattached_on_raise(tmp_path, monkeypatch):
+    clock = FakeClock()
+    loop = _loop(tmp_path, clock=clock)
+    loop._buffer = InboundBuffer(clock=clock)
+    loop._pending_chat_id = 777
+    loop._outbox_note_chats.add(777)
+    bot = FakeBot()
+    loop._bot = bot
+
+    monkeypatch.setattr(loop, "ensure_provider", lambda: None)
+    monkeypatch.setattr(loop, "_respawn", lambda: None)
+    monkeypatch.setattr("synapse_tg.loop.TypingAction", _NoopTyping)
+
+    send_calls: list[str] = []
+    attempts = {"n": 0}
+
+    class FlakyProvider:
+        session_id = None
+
+        def send(self, b):
+            attempts["n"] += 1
+            send_calls.append(b)
+            if attempts["n"] == 1:
+                raise ProviderDeadError("dead")
+
+    loop._provider = FlakyProvider()
+
+    previews: list[str] = []
+    orig_set_inflight = loop._set_inflight
+
+    def spy_set_inflight(chat_id_, body):
+        previews.append(body)
+        return orig_set_inflight(chat_id_, body)
+
+    monkeypatch.setattr(loop, "_set_inflight", spy_set_inflight)
+
+    async def fake_stream(bot_, chat_id, typing):
+        return "the reply", ""
+
+    monkeypatch.setattr(loop, "_stream_response", fake_stream)
+
+    async def _immediate(fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr("synapse_tg.loop.asyncio.to_thread", _immediate)
+
+    loop._buffer.add("hello")
+    clock.advance(60.0)
+    asyncio.run(loop.check_flush(Ctx(bot)))
+
+    # body_preview (-> body_preview/flush log/buf.prepend) stays clean on
+    # both attempts.
+    assert previews == ["hello", "hello"]
+    # the note was present on BOTH attempts — re-attached after the first
+    # provider.send raised, not lost.
+    assert send_calls == [f"{_OUTBOX_MODEL_NOTE}\nhello", f"{_OUTBOX_MODEL_NOTE}\nhello"]
+    # discarded only once the send actually went through.
+    assert 777 not in loop._outbox_note_chats
+
+
+def test_malformed_items_skipped_on_load(tmp_path):
+    path = tmp_path / "outbox.json"
+    path.write_text(json.dumps([
+        {"chat_id": 777, "bubble": {"kind": "text", "text": "ok"}, "reply_to": None,
+         "queued_at": 1000.0},
+        {"chat_id": "not-an-int", "bubble": {"kind": "text", "text": "bad chat"},
+         "queued_at": 1000.0},
+        {"chat_id": 777, "bubble": "not-a-dict", "queued_at": 1000.0},
+        {"chat_id": 777, "bubble": {"kind": "text", "text": "no queued_at"}},
+        "not even a dict",
+    ]))
+    alerts = RecordingAlerts()
+
+    ob = Outbox(path, max_age_sec=86400.0, max_items=300, alerts=alerts)
+
+    assert len(ob) == 1
+    assert ob.peek()["bubble"]["text"] == "ok"
+    drops = [a for a in alerts.written if a["kind"] == "tg_outbox_dropped"]
+    assert len(drops) == 4  # one per malformed item
+
+
+def test_save_failure_writes_alert(tmp_path, monkeypatch):
+    path = tmp_path / "outbox.json"
+    alerts = RecordingAlerts()
+    ob = Outbox(path, max_age_sec=86400.0, max_items=300, alerts=alerts)
+
+    def boom(_path, _data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("synapse_tg.outbox._atomic_write", boom)
+
+    ob.enqueue(777, {"kind": "text", "text": "x"}, None)
+
+    assert len(ob) == 1  # in-memory state still has it
+    saves = [a for a in alerts.written if a["kind"] == "tg_outbox_save_failed"]
+    assert len(saves) == 1
+    assert saves[0]["fingerprint"] == "tg.outbox_save_failed"
+
+
+def test_delivered_late_log_only_for_pre_queued_items(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="synapse_tg.loop")
+    clock = FakeClock()
+    loop = _loop(tmp_path, clock=clock)
+    # A genuine backlog: queued at t=1000, drained later at t=1050.
+    loop._outbox.enqueue(777, {"kind": "text", "text": "stale"}, None)
+    clock.advance(50.0)
+    bot = FakeBot()
+    loop._bot = bot
+
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+    assert any("delivered late" in r.message for r in caplog.records)
+    caplog.clear()
+
+    # Fresh content, enqueued and drained within the same call -> not "late".
+    asyncio.run(loop._deliver_reply(bot, 777, "fresh", ""))
+    assert not any("delivered late" in r.message for r in caplog.records)
+
+
+def test_long_drain_then_transient_schedules_from_failure_time(tmp_path):
+    clock = FakeClock()
+    loop = _loop(tmp_path, clock=clock)
+    loop._outbox.enqueue(777, {"kind": "text", "text": "a"}, None)
+    loop._outbox.enqueue(777, {"kind": "text", "text": "b"}, None)
+    loop._outbox.enqueue(777, {"kind": "text", "text": "c"}, None)
+    bot = FakeBot()
+    loop._bot = bot
+
+    # Each send takes real wall-clock time; the 3rd one fails transiently.
+    async def slow_send_message(**kwargs):
+        clock.advance(5.0)
+        i = bot._calls
+        bot._calls += 1
+        if i == 2:
+            raise NetworkError("boom")
+        bot._n += 1
+        bot.sent.append(kwargs)
+        return types.SimpleNamespace(message_id=bot._n)
+
+    bot.send_message = slow_send_message
+
+    asyncio.run(loop.drain_outbox(Ctx(bot)))
+
+    # Two sends succeeded (10s elapsed) before the 3rd failed transiently at
+    # t=1015 — next_attempt_at must come from THAT time, not the drain's
+    # start time (1000).
+    assert clock.now == 1015.0
+    assert loop._outbox_next_attempt_at == 1015.0 + 10.0

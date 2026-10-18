@@ -1,16 +1,20 @@
-"""Outbound send outbox: a persistent FIFO so a transient Telegram send
-failure (network blip, exhausted RetryAfter) delays a reply instead of
-losing it.
+"""Outbound send outbox: the single path every reply bubble goes through.
 
-Items are plain dicts shaped exactly like the typed bubbles split_for_tg_typed
-produces, plus routing metadata, so draining resends them through the normal
-text/voice/media paths unchanged:
-    {"chat_id": int, "bubble": <typed bubble dict>,
-     "reply_to": int | None, "queued_at": float}
+A reply is enqueued in full — durably, one persist — before any send is
+attempted. Draining then resends each item through the normal text/voice/
+media paths. This makes the outbox a crash boundary: once a batch is on
+disk, `_deliver_reply`'s `on_durable` callback (clears the inflight marker)
+can fire safely, because a crash after that point loses nothing — the next
+boot's Outbox just loads the same file and keeps draining.
+
+Items are plain dicts shaped like the typed bubbles split_for_tg_typed
+produces, plus routing/numbering metadata:
+    {"chat_id": int, "bubble": <typed bubble dict>, "reply_to": int | None,
+     "effect_id": str | None, "seq": int | None, "queued_at": float}
 
 Stored at <data_dir>/outbox.json, next to bridge_state.json. Persisted after
-every mutation (enqueue / pop / drop) so a crash mid-backlog loses nothing
-already queued.
+every mutation (enqueue / pop) so a crash mid-backlog loses nothing already
+queued.
 """
 
 from __future__ import annotations
@@ -46,9 +50,40 @@ def _atomic_write(path: Path, data: str) -> None:
                 pass
 
 
+def _validate_item(raw: Any) -> dict | None:
+    """Minimal shape check for one persisted item: int chat_id, dict bubble
+    with a str kind, numeric queued_at. reply_to/effect_id/seq are optional
+    and normalized to None when absent or the wrong type. None = reject —
+    a malformed item must never crash the drain job."""
+    if not isinstance(raw, dict):
+        return None
+    chat_id = raw.get("chat_id")
+    bubble = raw.get("bubble")
+    queued_at = raw.get("queued_at")
+    if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+        return None
+    if not isinstance(bubble, dict) or not isinstance(bubble.get("kind"), str):
+        return None
+    if not isinstance(queued_at, (int, float)) or isinstance(queued_at, bool):
+        return None
+    reply_to = raw.get("reply_to")
+    if not isinstance(reply_to, int) or isinstance(reply_to, bool):
+        reply_to = None
+    effect_id = raw.get("effect_id")
+    if not isinstance(effect_id, str):
+        effect_id = None
+    seq = raw.get("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        seq = None
+    return {
+        "chat_id": chat_id, "bubble": bubble, "reply_to": reply_to,
+        "effect_id": effect_id, "seq": seq, "queued_at": float(queued_at),
+    }
+
+
 class Outbox:
     """Persistent FIFO of queued bubbles, one entry per outbound Telegram
-    send that could not go out live."""
+    send."""
 
     def __init__(
         self,
@@ -73,30 +108,44 @@ class Outbox:
         """The head item without removing it, or None if empty."""
         return self._items[0] if self._items else None
 
-    def enqueue(self, chat_id: int, bubble: dict, reply_to: int | None) -> None:
-        """Append one item at the tail, enforce caps, persist."""
+    def chat_ids(self) -> set[int]:
+        """Unique chat_id of every item still queued."""
+        return {item["chat_id"] for item in self._items}
+
+    def enqueue_batch(self, items: list[dict]) -> None:
+        """Append multiple items at the tail in one go: one shared
+        queued_at, one cap sweep, one persist. Each item needs chat_id,
+        bubble, reply_to; effect_id/seq default to None when absent."""
+        if not items:
+            return
         now = self._clock()
-        self._items.append(
-            {"chat_id": chat_id, "bubble": bubble, "reply_to": reply_to, "queued_at": now}
-        )
+        for item in items:
+            entry = dict(item)
+            entry.setdefault("reply_to", None)
+            entry.setdefault("effect_id", None)
+            entry.setdefault("seq", None)
+            entry["queued_at"] = now
+            self._items.append(entry)
         self.enforce_caps(now)
         self._save()
 
-    def pop_sent(self) -> dict | None:
-        """Remove the head item after a successful send; persist. None if empty."""
-        if not self._items:
-            return None
-        item = self._items.pop(0)
-        self._save()
-        return item
+    def enqueue(
+        self, chat_id: int, bubble: dict, reply_to: int | None,
+        *, effect_id: str | None = None, seq: int | None = None,
+    ) -> None:
+        """Convenience single-item wrapper around enqueue_batch."""
+        self.enqueue_batch([
+            {"chat_id": chat_id, "bubble": bubble, "reply_to": reply_to,
+             "effect_id": effect_id, "seq": seq}
+        ])
 
-    def drop_head(self, reason: str) -> dict | None:
-        """Remove the head item after a permanent send failure: warn, write a
-        tg_outbox_dropped alert, persist. None if empty."""
+    def pop_sent(self) -> dict | None:
+        """Remove the head item — delivered, or permanently failed and
+        already handled (logged/alerted) by the caller; persist. None if
+        empty."""
         if not self._items:
             return None
         item = self._items.pop(0)
-        self._drop(item, reason)
         self._save()
         return item
 
@@ -122,15 +171,18 @@ class Outbox:
             "outbox: dropped queued %s bubble (chat_id=%s): %s",
             kind, item.get("chat_id"), reason,
         )
-        if self._alerts is not None:
-            try:
-                self._alerts.write(
-                    "warn", "tg_outbox_dropped",
-                    f"dropped queued {kind} bubble: {reason}",
-                    source="outbox", fingerprint="tg.outbox_dropped",
-                )
-            except Exception as e:
-                logger.warning("alerts.write failed: %s", e)
+        self._alert_dropped(f"dropped queued {kind} bubble: {reason}")
+
+    def _alert_dropped(self, message: str) -> None:
+        if self._alerts is None:
+            return
+        try:
+            self._alerts.write(
+                "warn", "tg_outbox_dropped", message,
+                source="outbox", fingerprint="tg.outbox_dropped",
+            )
+        except Exception as e:
+            logger.warning("alerts.write failed: %s", e)
 
     def _load(self) -> list[dict]:
         if not self._path.is_file():
@@ -144,10 +196,26 @@ class Outbox:
         if not isinstance(data, list):
             logger.warning("outbox file is not a list; starting empty")
             return []
-        return [item for item in data if isinstance(item, dict)]
+        items: list[dict] = []
+        for raw_item in data:
+            item = _validate_item(raw_item)
+            if item is None:
+                logger.warning("outbox: skipped malformed item on load: %r", raw_item)
+                self._alert_dropped("skipped malformed outbox item on load")
+                continue
+            items.append(item)
+        return items
 
     def _save(self) -> None:
         try:
             _atomic_write(self._path, json.dumps(self._items, ensure_ascii=False))
         except OSError as e:
-            logger.warning("outbox save failed (%s); in-memory state unchanged", e)
+            logger.warning("outbox save failed (%s); on-disk outbox is now stale", e)
+            if self._alerts is not None:
+                try:
+                    self._alerts.write(
+                        "warn", "tg_outbox_save_failed", f"outbox save failed: {e}",
+                        source="outbox", fingerprint="tg.outbox_save_failed",
+                    )
+                except Exception as e2:
+                    logger.warning("alerts.write failed: %s", e2)

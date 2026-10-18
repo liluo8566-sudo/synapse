@@ -193,6 +193,36 @@ def test_timed_out_is_transient_skips_fallback(tmp_path):
     assert calls["n"] == 1
 
 
+def test_bad_request_with_effect_retry_hitting_network_error_is_transient(tmp_path):
+    """BadRequest (effect) triggers the retry-without-effect branch; if THAT
+    attempt hits a network error, it must be transient too — not fall
+    through to the plain-text fallback (which can't fix a dead network)."""
+    loop = _loop(tmp_path)
+    bot = FakeBot()
+    calls = {"n": 0}
+
+    async def send_message(**kwargs):
+        calls["n"] += 1
+        if "message_effect_id" in kwargs:
+            from telegram.error import BadRequest
+            raise BadRequest("MESSAGE_EFFECT_ID_INVALID")
+        raise NetworkError("boom")
+
+    bot.send_message = send_message  # type: ignore[assignment]
+
+    outcome = asyncio.run(
+        loop._send_text_bubble(
+            bot,
+            {"chat_id": 1, "text": "hi", "message_effect_id": "123"},
+            {"chat_id": 1, "text": "hi"},
+        )
+    )
+    assert outcome.message is None
+    assert outcome.transient
+    # Only the effect attempt + the no-effect retry ran — no plain-text fallback.
+    assert calls["n"] == 2
+
+
 # --- media --------------------------------------------------------------
 
 def test_send_media_returns_true_on_success(tmp_path, no_real_sleep):
@@ -262,7 +292,7 @@ class FailBot(FakeBot):
         raise RuntimeError("all sends fail")
 
 
-def test_check_flush_send_failure_stops_bubbles_and_alerts(tmp_path, monkeypatch):
+def test_check_flush_send_failure_drops_each_bubble_and_alerts(tmp_path, monkeypatch):
     clock = _FakeClock()
     alerts = RecordingAlerts()
     loop = _loop(tmp_path, alerts=alerts)
@@ -296,13 +326,16 @@ def test_check_flush_send_failure_stops_bubbles_and_alerts(tmp_path, monkeypatch
     # Must not raise even though every send fails.
     asyncio.run(loop.check_flush(Ctx()))
 
-    # Alert fired exactly once at the first failed bubble; the rest were stopped.
-    assert len(alerts.written) == 1
-    a = alerts.written[0]
-    assert a["kind"] == "tg_send_rejected"
-    assert a["severity"] == "warn"
-    assert a["fingerprint"] == "tg.send_rejected"
-    assert "1/3" in a["message"]
+    # Single delivery path: all 3 bubbles were durably enqueued, then each
+    # permanently fails during the drain — dropped with its own alert rather
+    # than stopping the turn after the first failure. The outbox ends up
+    # empty (dropped, not stuck forever).
+    assert len(alerts.written) == 3
+    for a in alerts.written:
+        assert a["kind"] == "tg_send_rejected"
+        assert a["severity"] == "warn"
+        assert a["fingerprint"] == "tg.send_rejected"
+    assert len(loop._outbox) == 0
 
 
 async def _immediate(fn, *args):

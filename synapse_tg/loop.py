@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from telegram import Bot, Message, MessageOriginUser, ReactionTypeEmoji, Update
+from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import ContextTypes
 
@@ -1651,6 +1652,19 @@ class TgLoop:
                         if cid is not None:
                             self._last_outbound[cid] = time.monotonic()
                     return SendOutcome(sent)
+                except RetryAfter as e2:
+                    wait = float(getattr(e2, "retry_after", 0)) or 0.0
+                    logger.warning(
+                        "send_message RetryAfter exhausted after dropping effect (%.1fs) "
+                        "— treating as transient", wait,
+                    )
+                    return SendOutcome(None, transient=True, retry_after=wait)
+                except (NetworkError, TimedOut) as e2:
+                    logger.warning(
+                        "send_message network error after dropping effect, "
+                        "treating as transient: %s", e2,
+                    )
+                    return SendOutcome(None, transient=True)
                 except Exception as e2:
                     logger.warning(
                         "send_message failed after dropping effect, trying plain-text fallback: %s",
@@ -1694,12 +1708,14 @@ class TgLoop:
     ) -> SendOutcome:
         """Send one typed bubble (text/voice/media) exactly as produced by
         split_for_tg_typed or a queued outbox item, recording it via
-        _record_sent on success. Shared by _deliver_reply's live send loop
-        and drain_outbox's resumed sends so both bookkeep identically.
+        _record_sent on success. The sole send path: _deliver_reply only
+        ever enqueues, and drain_outbox is the only caller that sends — both
+        route every bubble through here.
 
         `seq` numbers repeat media of the same kind within one reply (passed
-        through to _record_sent) — callers resuming a queued item have no
-        such grouping, so they pass seq=None.
+        through to _record_sent) — computed once at enqueue time so a
+        dropped media bubble still leaves later numbers matching the order
+        of the tags in the original reply.
         """
         kind = bubble["kind"]
         if kind == "text":
@@ -1721,6 +1737,20 @@ class TgLoop:
             voice_text = bubble["text"]
             audio_path: str | None = None
             if self._cfg.tts_effective_enabled():
+                # Connectivity probe before paying for TTS synthesis (ElevenLabs
+                # is metered) — a flaky network must not re-synthesize on every
+                # drain tick of a long outage.
+                try:
+                    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
+                except RetryAfter as e:
+                    wait = float(getattr(e, "retry_after", 0)) or 0.0
+                    logger.warning("voice probe: RetryAfter %.1fs, skipping TTS synth", wait)
+                    return SendOutcome(None, transient=True, retry_after=wait)
+                except (NetworkError, TimedOut) as e:
+                    logger.warning("voice probe: network error, skipping TTS synth: %s", e)
+                    return SendOutcome(None, transient=True)
+                except Exception as e:
+                    logger.warning("voice probe: non-network error, trying TTS anyway: %s", e)
                 audio_path = await _tts.synthesize(voice_text, self._cfg)
             if audio_path is not None:
                 try:
@@ -1730,16 +1760,22 @@ class TgLoop:
                         send_retry_max=self._cfg.send_retry_max,
                         retry_after_cap_sec=self._cfg.retry_after_cap_sec,
                         effect_id=effect_id,
+                        raise_transient=True,
                     )
-                    if sent is not None:
-                        self._record_sent(sent.message_id, "voice", voice_text)
-                        voice_ledger.record(self._voice_ledger_path, sent, voice_text)
-                    return SendOutcome(sent)
+                except RetryAfter as e:
+                    wait = float(getattr(e, "retry_after", 0)) or 0.0
+                    return SendOutcome(None, transient=True, retry_after=wait)
+                except (NetworkError, TimedOut):
+                    return SendOutcome(None, transient=True)
                 finally:
                     try:
                         os.unlink(audio_path)
                     except OSError:
                         pass
+                if sent is not None:
+                    self._record_sent(sent.message_id, "voice", voice_text)
+                    voice_ledger.record(self._voice_ledger_path, sent, voice_text)
+                return SendOutcome(sent)
             send_kwargs = dict(chat_id=chat_id, text=voice_text)
             fallback_kwargs = dict(chat_id=chat_id, text=voice_text)
             if reply_to_id is not None:
@@ -1753,14 +1789,21 @@ class TgLoop:
             return outcome
 
         # media: image / gif / video / file / sticker
-        sent = await send_media(
-            bot, chat_id, kind, bubble["path"],
-            reply_to=reply_to_id,
-            send_retry_max=self._cfg.send_retry_max,
-            retry_after_cap_sec=self._cfg.retry_after_cap_sec,
-            spoiler=bubble.get("spoiler", False),
-            effect_id=effect_id,
-        )
+        try:
+            sent = await send_media(
+                bot, chat_id, kind, bubble["path"],
+                reply_to=reply_to_id,
+                send_retry_max=self._cfg.send_retry_max,
+                retry_after_cap_sec=self._cfg.retry_after_cap_sec,
+                spoiler=bubble.get("spoiler", False),
+                effect_id=effect_id,
+                raise_transient=True,
+            )
+        except RetryAfter as e:
+            wait = float(getattr(e, "retry_after", 0)) or 0.0
+            return SendOutcome(None, transient=True, retry_after=wait)
+        except (NetworkError, TimedOut):
+            return SendOutcome(None, transient=True)
         if sent is not None:
             self._record_sent(sent.message_id, kind, os.path.basename(bubble["path"]), seq=seq)
         return SendOutcome(sent)
@@ -1865,10 +1908,6 @@ class TgLoop:
                 trigger_msg_id = NO_DEFAULT_REACT_TARGET
             self._last_flushed_group_id[chat_id] = last_group_id
 
-        if chat_id in self._outbox_note_chats:
-            body = f"{_OUTBOX_MODEL_NOTE}\n{body}"
-            self._outbox_note_chats.discard(chat_id)
-
         logger.info("flush: %r", body[:120])
         typing = TypingAction(bot, chat_id)
 
@@ -1884,8 +1923,17 @@ class TgLoop:
                             typing.start()
                             # Persist marker before send so a crash after send
                             # but before delivery is detectable on next boot.
+                            # body itself stays clean (used for body_preview,
+                            # the flush log above, and buf.prepend below) —
+                            # the model note is prepended only to what the
+                            # provider actually receives, and the chat is
+                            # forgotten only once that send has gone through.
                             self._set_inflight(chat_id, body)
-                            await asyncio.to_thread(self._provider.send, body)
+                            noted = chat_id in self._outbox_note_chats
+                            send_body = f"{_OUTBOX_MODEL_NOTE}\n{body}" if noted else body
+                            await asyncio.to_thread(self._provider.send, send_body)
+                            if noted:
+                                self._outbox_note_chats.discard(chat_id)
                             response, thinking = await self._stream_response(bot, chat_id, typing)
                             if self._provider and self._provider.session_id:
                                 if self._state.session_id != self._provider.session_id:
@@ -1926,7 +1974,10 @@ class TgLoop:
             ):
                 await self._send_provider_notice(bot, chat_id, "provider.turn_capped")
 
-            await self._deliver_reply(bot, chat_id, response, thinking, trigger_msg_id=trigger_msg_id)
+            await self._deliver_reply(
+                bot, chat_id, response, thinking,
+                trigger_msg_id=trigger_msg_id, on_durable=self._clear_inflight,
+            )
             self._clear_inflight()
         finally:
             self._notice_defer -= 1
@@ -2111,20 +2162,9 @@ class TgLoop:
             time.monotonic() - start, len(sent_ids), n,
         )
 
-    def _queue_bubbles(self, chat_id: int, bubbles: list[dict], reply_to_id: int | None) -> None:
-        """Append bubbles to the outbox tail — the ones that won't go out
-        live this turn. The first carries reply_to_id (if any), matching the
-        one-shot reply_to semantics of a live send; later ones carry none.
-        Remembers chat_id so the next flushed private body for it gets
-        _OUTBOX_MODEL_NOTE prepended (see _flush_one)."""
-        for i, bubble in enumerate(bubbles):
-            self._outbox.enqueue(chat_id, bubble, reply_to_id if i == 0 else None)
-        self._outbox_note_chats.add(chat_id)
-
     def _note_outbox_transient_failure(self, now: float, retry_after: float | None) -> None:
-        """Backoff bookkeeping shared by a transient failure hit live
-        (_deliver_reply) or while draining (drain_outbox): exponential
-        outbox_retry_base_sec * 2**(failures-1), capped at
+        """Backoff bookkeeping for a transient failure hit while draining:
+        exponential outbox_retry_base_sec * 2**(failures-1), capped at
         outbox_retry_cap_sec, extended to at least a RetryAfter hint."""
         self._outbox_failures += 1
         backoff = min(
@@ -2138,35 +2178,70 @@ class TgLoop:
             self._outbox_failures, wait,
         )
 
-    async def _drain_outbox_locked(self, bot: Bot, now: float) -> None:
+    async def _drain_outbox_locked(self, bot: Bot) -> None:
         """Send queued items head-first until empty or a transient failure.
         Caller must hold _send_lock. Shared by the drain_outbox job (which
         checks backoff before calling) and _deliver_reply (which calls this
-        unconditionally, ignoring backoff, before sending anything new)."""
-        self._outbox.enforce_caps(now)
+        unconditionally, ignoring backoff — once before sending anything new,
+        once after enqueueing it).
+
+        Reads the clock fresh for each decision (cap sweep, and again at a
+        transient failure) rather than once at entry — a drain can run long
+        (several network round-trips), so a stale reading would under-shoot
+        next_attempt_at."""
+        drain_started_at = self._clock()
+        self._outbox.enforce_caps(drain_started_at)
         delivered = 0
-        oldest_queued_at: float | None = None
+        late_delivered = False
+        oldest_late_queued_at: float | None = None
         while True:
             item = self._outbox.peek()
             if item is None:
                 break
-            if oldest_queued_at is None:
-                oldest_queued_at = item["queued_at"]
             outcome = await self._send_bubble(
-                bot, item["chat_id"], item["bubble"], item["reply_to"], None,
+                bot, item["chat_id"], item["bubble"], item["reply_to"],
+                item.get("effect_id"), seq=item.get("seq"),
             )
             if outcome.message is not None:
                 self._outbox.pop_sent()
                 delivered += 1
+                if item["queued_at"] < drain_started_at:
+                    late_delivered = True
+                    if oldest_late_queued_at is None or item["queued_at"] < oldest_late_queued_at:
+                        oldest_late_queued_at = item["queued_at"]
                 await asyncio.sleep(_SEND_GAP_SEC)
                 continue
             if outcome.transient:
+                now = self._clock()
                 self._note_outbox_transient_failure(now, outcome.retry_after)
+                for cid in self._outbox.chat_ids():
+                    self._outbox_note_chats.add(cid)
                 return
+            # Permanent failure: drop and keep going (no more stop-the-turn —
+            # this is draining a backlog, not a single live reply).
             kind = item["bubble"].get("kind", "?")
-            self._outbox.drop_head(f"permanent send failure ({kind})")
-        if delivered:
-            age = now - (oldest_queued_at if oldest_queued_at is not None else now)
+            if kind == "text":
+                logger.warning(
+                    "send_message failed for queued text bubble — dropping"
+                )
+                if self._alerts is not None:
+                    try:
+                        self._alerts.write(
+                            "warn", "tg_send_rejected",
+                            "queued text bubble permanently failed and was dropped",
+                            source="drain_outbox", fingerprint="tg.send_rejected",
+                        )
+                    except Exception as ae:
+                        logger.warning("alerts.write failed: %s", ae)
+            else:
+                logger.warning(
+                    "send_media failed for queued bubble (%s) — continuing", kind
+                )
+            self._outbox.pop_sent()
+        if late_delivered:
+            age = drain_started_at - (
+                oldest_late_queued_at if oldest_late_queued_at is not None else drain_started_at
+            )
             logger.info(
                 "outbox drained: %d bubble(s) delivered late (oldest queued %ds ago)",
                 delivered, int(age),
@@ -2186,15 +2261,28 @@ class TgLoop:
         if now < self._outbox_next_attempt_at:
             return
         async with self._send_lock:
-            await self._drain_outbox_locked(self._bot, now)
+            await self._drain_outbox_locked(self._bot)
 
     async def _deliver_reply(
         self, bot: Bot, chat_id: int, response: str, thinking: str,
         trigger_msg_id: int | None = None,  # or NO_DEFAULT_REACT_TARGET
+        on_durable: Callable[[], None] | None = None,
     ) -> None:
         """Send one completed turn (thinking blockquote + quote-tag resolution
-        + split + media + retry/fallback). Shared by the solicited reply path
-        and unsolicited (background-task) turns so both deliver identically.
+        + split + outbox). Shared by the solicited reply path and unsolicited
+        (background-task) turns so both deliver identically.
+
+        Single delivery path: every bubble is durably enqueued (one persist)
+        BEFORE any send is attempted, then drained immediately unless an
+        older backlog is already stuck. This removes the live-send/queue
+        split that let a crash between "sent" and `_clear_inflight` cause a
+        transcript-recovered resend of content already sent or queued —
+        `on_durable` fires right after the enqueue persists, before any send,
+        so the marker clears as soon as the turn is safe on disk.
+        `_flush_one` passes its `_clear_inflight` (and still calls it again
+        after this returns — idempotent). Unsolicited turns (_stream_response,
+        the idle listener) and feed_turn pass nothing: they must never clear
+        the solicited turn's own marker.
 
         `trigger_msg_id`: default <react> target, snapshotted by the caller
         right after its inbound batch was taken. None (every caller except
@@ -2208,11 +2296,8 @@ class TgLoop:
             # HTML-comment silence protocol: strip all <!-- ... --> before delivering.
             response = strip_html_comments(response)
 
-            # <react> tags: stripped after silence-comments, before <quote> —
-            # and applied before any bubble (thinking or text) ships below.
+            # <react> tags: stripped after silence-comments, before <quote>.
             response, react_tags = reactions.extract_react_tags(response)
-            if react_tags:
-                await self._apply_reactions(bot, chat_id, trigger_msg_id, react_tags)
 
             # <effect> tag: private chat only, lands on the first outgoing reply
             # bubble below (thinking bubbles never carry it). Only the first tag
@@ -2235,36 +2320,51 @@ class TgLoop:
                     if effect_id is None:
                         logger.warning("effect: emoji not in whitelist (emoji=%r)", raw_emoji)
 
-            # Thinking bubble: send before the early-return so silent turns still show it.
-            # Sent from the ORIGINAL text immediately — translation (if configured)
-            # happens afterward as a background edit, never blocking the turn.
+            # Drain any existing backlog FIRST — before reactions/thinking/
+            # anything new ships — so a new thinking bubble can never land
+            # ahead of older queued text, and this turn's own bubbles below
+            # queue behind it instead of racing ahead of older ones.
+            await self._drain_outbox_locked(bot)
+            backlog = len(self._outbox) > 0
+
+            if react_tags:
+                await self._apply_reactions(bot, chat_id, trigger_msg_id, react_tags)
+
+            # Thinking bubble: send before the early-return so silent turns still
+            # show it — unless an older backlog is stuck, in which case a fresh
+            # thinking bubble would visibly land ahead of it.
             if thinking and self._state.thinking_on:
-                think_bubbles = pack_for_tg(thinking)
-                n = len(think_bubbles)
-                sent_ids: list[int] = []
-                for i, bubble_text in enumerate(think_bubbles, start=1):
-                    prefix = "\U0001f4ad\n" if n == 1 else f"\U0001f4ad ({i}/{n})\n"
-                    think_html = _think_html(prefix, bubble_text)
-                    try:
-                        msg = await bot.send_message(
-                            chat_id=chat_id, text=think_html, parse_mode="HTML"
+                if backlog:
+                    logger.info("thinking skipped: outbox backlog")
+                else:
+                    think_bubbles = pack_for_tg(thinking)
+                    n = len(think_bubbles)
+                    sent_ids: list[int] = []
+                    for i, bubble_text in enumerate(think_bubbles, start=1):
+                        prefix = "\U0001f4ad\n" if n == 1 else f"\U0001f4ad ({i}/{n})\n"
+                        think_html = _think_html(prefix, bubble_text)
+                        try:
+                            msg = await bot.send_message(
+                                chat_id=chat_id, text=think_html, parse_mode="HTML"
+                            )
+                            sent_ids.append(msg.message_id)
+                            self._record_sent(msg.message_id, "thinking", bubble_text)
+                        except Exception as e:
+                            logger.warning("thinking send failed (bubble %d/%d): %s", i, n, e)
+                            break
+                    target = self._cfg.thinking_translate_to
+                    if sent_ids and target and needs_translation(thinking, target):
+                        task = asyncio.create_task(
+                            self._translate_thinking_in_place(bot, chat_id, sent_ids, thinking)
                         )
-                        sent_ids.append(msg.message_id)
-                        self._record_sent(msg.message_id, "thinking", bubble_text)
-                    except Exception as e:
-                        logger.warning("thinking send failed (bubble %d/%d): %s", i, n, e)
-                        break
-                target = self._cfg.thinking_translate_to
-                if sent_ids and target and needs_translation(thinking, target):
-                    task = asyncio.create_task(
-                        self._translate_thinking_in_place(bot, chat_id, sent_ids, thinking)
-                    )
-                    self._bg_tasks.add(task)
-                    task.add_done_callback(self._bg_tasks.discard)
+                        self._bg_tasks.add(task)
+                        task.add_done_callback(self._bg_tasks.discard)
 
             if not response:
                 if effect_tags:
                     logger.info("effect: reply was <effect> tag(s) only, nothing to send")
+                if on_durable is not None:
+                    on_durable()
                 return
 
             reply_to_id = None
@@ -2282,70 +2382,45 @@ class TgLoop:
             bubbles = split_for_tg_typed(response)
             total = len(bubbles)
 
-            # Outbox: drain any existing backlog before sending anything new,
-            # so delivery order never inverts. If it survives the attempt (a
-            # transient failure stopped the drain), this reply's bubbles
-            # queue behind it instead of racing ahead of older ones.
-            await self._drain_outbox_locked(bot, self._clock())
-            if len(self._outbox):
-                self._queue_bubbles(chat_id, bubbles, reply_to_id)
+            # Enqueue the whole reply in one batch, one persist — durable
+            # before any send is attempted. effect_id/reply_to land on the
+            # first bubble only (one-shot, matching a live send); seq numbers
+            # repeat media of the same kind, computed here (not at drain
+            # time) so a later-dropped media bubble still leaves subsequent
+            # numbers matching the order of the tags in the reply.
+            media_seq: collections.Counter[str] = collections.Counter()
+            items: list[dict] = []
+            for idx, bubble in enumerate(bubbles):
+                seq = None
+                if bubble["kind"] not in ("text", "voice"):
+                    media_seq[bubble["kind"]] += 1
+                    seq = media_seq[bubble["kind"]]
+                items.append({
+                    "chat_id": chat_id,
+                    "bubble": bubble,
+                    "reply_to": reply_to_id if idx == 0 else None,
+                    "effect_id": effect_id if idx == 0 else None,
+                    "seq": seq,
+                })
+            self._outbox.enqueue_batch(items)
+            if backlog:
+                self._outbox_note_chats.add(chat_id)
+
+            if on_durable is not None:
+                on_durable()
+
+            if backlog:
                 logger.warning(
                     "reply queued: %d bubble(s) behind an existing backlog", total,
                 )
                 return
 
-            media_seq: collections.Counter[str] = collections.Counter()
-            for idx, bubble in enumerate(bubbles):
-                this_reply_to = reply_to_id
-                reply_to_id = None
-                this_effect = effect_id if idx == 0 else None
-                seq = None
-                if bubble["kind"] not in ("text", "voice"):
-                    # Count this media's number before sending — a failed send
-                    # still uses up its slot, so later numbers keep matching
-                    # the order of the tags in the reply.
-                    media_seq[bubble["kind"]] += 1
-                    seq = media_seq[bubble["kind"]]
-
-                outcome = await self._send_bubble(
-                    bot, chat_id, bubble, this_reply_to, this_effect, seq=seq,
+            await self._drain_outbox_locked(bot)
+            if len(self._outbox):
+                logger.warning(
+                    "reply queued: %d bubble(s) after network failure", total,
                 )
-                if outcome.message is not None:
-                    await asyncio.sleep(_SEND_GAP_SEC)
-                    continue
-                if outcome.transient:
-                    self._queue_bubbles(chat_id, bubbles[idx:], this_reply_to)
-                    self._note_outbox_transient_failure(self._clock(), outcome.retry_after)
-                    logger.warning(
-                        "reply queued: %d bubble(s) after network failure at bubble %d/%d",
-                        total - idx, idx + 1, total,
-                    )
-                    return
-                if bubble["kind"] == "text":
-                    lost = total - idx
-                    logger.warning(
-                        "send_message failed at bubble %d/%d — %d bubble(s) of the turn stopped",
-                        idx + 1, total, lost,
-                    )
-                    if self._alerts is not None:
-                        try:
-                            self._alerts.write(
-                                "warn",
-                                "tg_send_rejected",
-                                f"send_message failed at bubble {idx + 1}/{total}; "
-                                f"{lost} bubble(s) of the turn stopped",
-                                source="loop.check_flush",
-                                fingerprint="tg.send_rejected",
-                            )
-                        except Exception as ae:
-                            logger.warning("alerts.write failed: %s", ae)
-                    return
-                if bubble["kind"] != "voice":
-                    logger.warning(
-                        "send_media failed for bubble %d/%d (%s) — continuing",
-                        idx + 1, total, bubble["kind"],
-                    )
-                await asyncio.sleep(_SEND_GAP_SEC)
+                return
 
             logger.info("reply delivered: %d bubble(s)", total)
             task = asyncio.create_task(

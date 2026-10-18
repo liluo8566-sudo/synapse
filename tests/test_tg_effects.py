@@ -8,7 +8,7 @@ import asyncio
 import types
 
 import pytest
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from synapse_tg import effects
 from synapse_tg.config import TgConfig
@@ -237,6 +237,64 @@ def test_send_media_bad_request_with_effect_retry_also_fails(tmp_path):
 
     bot = _AlwaysFail()
     sent = asyncio.run(send_media(bot, 1, "image", str(f), effect_id="123"))
+    assert sent is None
+
+
+# ── send_media: raise_transient (outbox wiring) ─────────────────────────────
+
+
+def test_send_media_raise_transient_reraises_network_error(tmp_path):
+    f = tmp_path / "a.png"
+    f.write_bytes(b"x")
+
+    class _NetworkFail(_MediaBot):
+        async def send_photo(self, **kwargs):
+            raise NetworkError("boom")
+
+    bot = _NetworkFail()
+    with pytest.raises(NetworkError):
+        asyncio.run(send_media(bot, 1, "image", str(f), raise_transient=True))
+
+
+def test_send_media_raise_transient_reraises_exhausted_retry_after(tmp_path):
+    f = tmp_path / "a.png"
+    f.write_bytes(b"x")
+
+    class _RetryAfterFail(_MediaBot):
+        async def send_photo(self, **kwargs):
+            raise RetryAfter(200)  # beyond the default 60s cap
+
+    bot = _RetryAfterFail()
+    with pytest.raises(RetryAfter):
+        asyncio.run(send_media(bot, 1, "image", str(f), raise_transient=True))
+
+
+def test_send_media_raise_transient_false_still_swallows_network_error(tmp_path):
+    """Default (raise_transient=False) behaviour is unchanged."""
+    f = tmp_path / "a.png"
+    f.write_bytes(b"x")
+
+    class _NetworkFail(_MediaBot):
+        async def send_photo(self, **kwargs):
+            raise NetworkError("boom")
+
+    bot = _NetworkFail()
+    sent = asyncio.run(send_media(bot, 1, "image", str(f)))
+    assert sent is None
+
+
+def test_send_media_raise_transient_does_not_affect_bad_request(tmp_path):
+    """BadRequest is never transient, even with raise_transient=True — stays
+    swallowed to None (effect-retry path, no effect set here so no retry)."""
+    f = tmp_path / "a.png"
+    f.write_bytes(b"x")
+
+    class _AlwaysFail(_MediaBot):
+        async def send_photo(self, **kwargs):
+            raise BadRequest("still bad")
+
+    bot = _AlwaysFail()
+    sent = asyncio.run(send_media(bot, 1, "image", str(f), raise_transient=True))
     assert sent is None
 
 
