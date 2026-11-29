@@ -11,6 +11,9 @@ status line. Designed so /info can render `42%(5h) 17%(7d)` instead of the
     log a warning. `.fetch()` MUST NEVER raise into the caller.
 
 Endpoint shape captured in docs/notes/oauth-usage-endpoint.md.
+
+SnapshotUsageClient reads the statusline snapshot cc writes instead; it is the
+live source now, since the oauth endpoint rejects the current setup-token.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +50,7 @@ class Usage:
     seven_day_pct: float | None = None
     five_hour_resets_at_unix: int | None = None
     seven_day_resets_at_unix: int | None = None
+    captured_at_unix: int | None = None
 
 
 class UsageClient:
@@ -110,6 +114,45 @@ class UsageClient:
             return None
 
 
+SNAPSHOT_PATH = Path.home() / ".local" / "state" / "cc-rate-limits.json"
+
+
+class SnapshotUsageClient:
+    """Reads the cc statusline snapshot on every call. Never raises."""
+
+    def __init__(
+        self,
+        path: Path = SNAPSHOT_PATH,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._path = path
+        self._clock = clock
+
+    def fetch(self) -> Usage | None:
+        try:
+            raw = self._path.read_bytes()
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                logger.warning("usage snapshot: not a JSON object")
+                return None
+            usage = _parse_usage(raw)
+            captured = _iso_unix(data.get("captured_at"))
+        except Exception as e:
+            logger.warning("usage snapshot: bad file %s", e)
+            return None
+        now = self._clock()
+        return replace(
+            usage,
+            five_hour_pct=_reset_pct(usage.five_hour_pct, usage.five_hour_resets_at_unix, now),
+            seven_day_pct=_reset_pct(usage.seven_day_pct, usage.seven_day_resets_at_unix, now),
+            captured_at_unix=captured,
+        )
+
+
 # ── helpers ──────────────────────────────────────────────────────────
 
 
@@ -165,6 +208,21 @@ def _window_resets(window: object) -> int | None:
         return int(datetime.fromisoformat(s).timestamp())
     except ValueError:
         return None
+
+
+def _iso_unix(value: object) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except ValueError:
+        return None
+
+
+def _reset_pct(pct: float | None, resets_at_unix: int | None, now: float) -> float | None:
+    if resets_at_unix is not None and resets_at_unix <= now:
+        return 0.0
+    return pct
 
 
 def _load_token() -> str | None:

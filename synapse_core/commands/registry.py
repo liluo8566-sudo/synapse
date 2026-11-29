@@ -220,10 +220,10 @@ class CommandContext:
     compact_handler: Callable[[], str] = field(
         default_factory=lambda: lambda: messages.t("compact.ok", "cn")
     )
-    # /info real usage%: oauth /api/oauth/usage cached fetcher. Returns Usage
-    # snapshot or None (no token / network down / cold-start 429). Default
-    # no-op so tests + bridges without the oauth wiring fall back to the
-    # legacy `?(5h) ?(7d)` placeholder.
+    # /info real usage%: cc statusline snapshot fetcher (SnapshotUsageClient).
+    # Returns Usage or None (no snapshot file / unreadable). Default no-op so
+    # tests + bridges without the usage wiring fall back to the legacy
+    # `?(5h) ?(7d)` placeholder.
     usage_client: Callable[[], Usage | None] = field(
         default_factory=lambda: lambda: None
     )
@@ -381,16 +381,18 @@ class Registry:
 
         Two lines, `\\n`-joined (WeChat renders as a single bubble):
           line 1: ``model | cwd | Health:<word>``
-          line 2: ``<sid8> | <session_age> | 53%(5h) 17%(7d) | <ctx>k``
+          line 2: ``<sid8> | <session_age> | 53%(5h) 17%(7d)[ @HH:MM] | <ctx>k``
 
         - sid renders the first 8 chars only, or ``—`` when no session yet
           (no ``SID-`` prefix — the field position carries the meaning).
         - session_age is the real session lifespan from marrow created_at,
           falling back to bridge-init time if marrow is unavailable. ``?`` until
           the first sid arrives.
-        - 5h / 7d come from oauth ``/api/oauth/usage`` via UsageClient,
-          cached, never raises. Per-window fallback to the legacy
-          rate_limit_event hours-until-reset (5h) and ``?(7d)`` placeholder.
+        - 5h / 7d come from cc's statusline snapshot via SnapshotUsageClient
+          (``~/.local/state/cc-rate-limits.json``), never raises. Per-window
+          fallback to the legacy rate_limit_event hours-until-reset (5h) and
+          ``?(7d)`` placeholder. A snapshot capture time renders as `` @HH:MM``
+          (local time) after the pair.
         - Tokens: current context ≈ last assistant turn's
           input + cache_read + cache_creation (NOT cumulative — cache_read
           repeats across turns and inflates by N× otherwise).
@@ -415,8 +417,11 @@ class Registry:
         seven_d = self._format_usage_pct(
             usage.seven_day_pct if usage else None, "7d"
         ) or "?(7d)"
+        captured = ""
+        if usage is not None and usage.captured_at_unix is not None:
+            captured = " @" + datetime.fromtimestamp(usage.captured_at_unix).strftime("%H:%M")
         tokens = self._format_tokens(state.last_assistant_usage)
-        line2 = f"{sid_disp} | {session_age} | {five_h} {seven_d} | {tokens}"
+        line2 = f"{sid_disp} | {session_age} | {five_h} {seven_d}{captured} | {tokens}"
 
         return f"{line1} | {line2}"
 

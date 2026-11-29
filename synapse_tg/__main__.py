@@ -23,7 +23,7 @@ from synapse_core.health import HealthGate
 from synapse_core.logging_config import configure_logging
 from synapse_core.sessionend.idle import IdleFireLoop
 from synapse_core.sessionend.tracker import SessionTracker
-from synapse_core.usage import UsageClient
+from synapse_core.usage import SnapshotUsageClient
 
 from .config import DEFAULT_LOG_PATH, load_config
 from .loop import TgLoop
@@ -113,7 +113,7 @@ def main() -> int:
         logger.warning("unclean restart detected: %s", boot_info)
 
     sessions = SessionTracker(state_path=session_state_path)
-    usage_client = UsageClient()
+    usage_client = SnapshotUsageClient()
 
     # --- closures (box pattern for deferred loop ref) ---
     loop_box: dict = {"loop": None}

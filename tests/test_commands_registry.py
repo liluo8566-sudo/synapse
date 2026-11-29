@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from synapse_core.commands.registry import CommandContext, Registry
@@ -124,6 +126,26 @@ def test_info_usage_client_raises_falls_back() -> None:
     assert reply is not None
     assert "?(5h)" in reply
     assert "?(7d)" in reply
+
+
+def test_info_usage_capture_time_suffix_local() -> None:
+    s = BridgeState(model="claude-opus-4-7")
+    captured = int(datetime(2026, 11, 29, 21, 14).timestamp())  # naive = local
+    usage = Usage(five_hour_pct=32.0, seven_day_pct=20.0, captured_at_unix=captured)
+    reg, _, _ = _make(s, usage_client=lambda: usage)
+    _, reply = reg.dispatch("/info")
+    assert reply is not None
+    assert "| 32%(5h) 20%(7d) @21:14 | " in reply
+
+
+def test_info_usage_no_capture_time_no_suffix() -> None:
+    s = BridgeState(model="claude-opus-4-7")
+    usage = Usage(five_hour_pct=32.0, seven_day_pct=20.0)
+    reg, _, _ = _make(s, usage_client=lambda: usage)
+    _, reply = reg.dispatch("/info")
+    assert reply is not None
+    assert "| 32%(5h) 20%(7d) | " in reply
+    assert "@" not in reply
 
 
 @pytest.mark.parametrize("cmd", ["/info", "/status", "/usage"])

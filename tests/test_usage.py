@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime
 
-from synapse_core.usage import USAGE_URL, Usage, UsageClient
+import pytest
+
+from synapse_core.usage import USAGE_URL, SnapshotUsageClient, Usage, UsageClient
 
 _SAMPLE_BODY = json.dumps(
     {
@@ -195,3 +198,110 @@ def test_partial_response_one_window_null() -> None:
     assert usage.five_hour_pct == 12.0
     assert usage.seven_day_pct is None
     assert usage.seven_day_resets_at_unix is None
+
+
+# ── SnapshotUsageClient ───────────────────────────────────────────
+
+_NOW = datetime(2026, 11, 29, 14, 0, tzinfo=UTC).timestamp()
+
+
+def _unix(*args: int) -> int:
+    return int(datetime(*args, tzinfo=UTC).timestamp())
+
+
+def test_snapshot_valid_file_parses_windows_and_capture_time(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text(
+        json.dumps(
+            {
+                "five_hour": {"utilization": 32.0, "resets_at": "2026-12-01T16:10:00+00:00"},
+                "seven_day": {"utilization": 20.0, "resets_at": "2026-12-05T13:00:00+00:00"},
+                "captured_at": "2026-11-29T13:14:05+00:00",
+            }
+        )
+    )
+    c = SnapshotUsageClient(path, clock=lambda: _NOW)
+    assert c.fetch() == Usage(
+        five_hour_pct=32.0,
+        seven_day_pct=20.0,
+        five_hour_resets_at_unix=_unix(2026, 12, 1, 16, 10),
+        seven_day_resets_at_unix=_unix(2026, 12, 5, 13, 0),
+        captured_at_unix=_unix(2026, 11, 29, 13, 14, 5),
+    )
+
+
+def test_snapshot_reads_file_on_every_call(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text(json.dumps({"five_hour": {"utilization": 10.0}}))
+    c = SnapshotUsageClient(path, clock=lambda: _NOW)
+    assert c.fetch().five_hour_pct == 10.0
+    path.write_text(json.dumps({"five_hour": {"utilization": 60.0}}))
+    assert c.fetch().five_hour_pct == 60.0
+
+
+def test_snapshot_missing_file_returns_none(tmp_path) -> None:
+    c = SnapshotUsageClient(tmp_path / "absent.json", clock=lambda: _NOW)
+    assert c.fetch() is None
+
+
+@pytest.mark.parametrize("body", [b"{not json", b"", b"[1, 2]", b'"text"', b"\x80\x81"])
+def test_snapshot_corrupt_file_returns_none(tmp_path, caplog, body: bytes) -> None:
+    path = tmp_path / "rl.json"
+    path.write_bytes(body)
+    c = SnapshotUsageClient(path, clock=lambda: _NOW)
+    with caplog.at_level(logging.WARNING, logger="synapse_core.usage"):
+        assert c.fetch() is None
+    assert any("usage snapshot" in r.message for r in caplog.records)
+
+
+def test_snapshot_partial_windows(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text(
+        json.dumps(
+            {
+                "five_hour": {"resets_at": "2026-12-01T16:10:00+00:00"},
+                "seven_day": {"utilization": 20.0},
+            }
+        )
+    )
+    usage = SnapshotUsageClient(path, clock=lambda: _NOW).fetch()
+    assert usage is not None
+    assert usage.five_hour_pct is None
+    assert usage.five_hour_resets_at_unix == _unix(2026, 12, 1, 16, 10)
+    assert usage.seven_day_pct == 20.0
+    assert usage.seven_day_resets_at_unix is None
+    assert usage.captured_at_unix is None
+
+
+def test_snapshot_past_resets_at_reports_zero(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text(
+        json.dumps(
+            {
+                "five_hour": {"utilization": 88.0, "resets_at": "2026-11-29T13:00:00+00:00"},
+                "seven_day": {"utilization": 20.0, "resets_at": "2026-12-05T13:00:00+00:00"},
+            }
+        )
+    )
+    usage = SnapshotUsageClient(path, clock=lambda: _NOW).fetch()
+    assert usage is not None
+    assert usage.five_hour_pct == 0.0
+    assert usage.seven_day_pct == 20.0
+
+
+@pytest.mark.parametrize(
+    ("captured_at", "expected"),
+    [
+        ("2026-11-29T13:14:05+00:00", _unix(2026, 11, 29, 13, 14, 5)),
+        ("not a time", None),
+        (1234, None),
+        (None, None),
+    ],
+)
+def test_snapshot_captured_at_parsing(tmp_path, captured_at, expected) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text(json.dumps({"five_hour": {"utilization": 5.0}, "captured_at": captured_at}))
+    usage = SnapshotUsageClient(path, clock=lambda: _NOW).fetch()
+    assert usage is not None
+    assert usage.captured_at_unix == expected
+    assert usage.five_hour_pct == 5.0

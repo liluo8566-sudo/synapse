@@ -41,7 +41,7 @@ from synapse_core.sessionend.idle import IdleFireLoop
 from synapse_core.sessionend.tracker import SessionTracker
 from .sleep import SleepWakeObserver
 from synapse_core.state import BridgeState
-from synapse_core.usage import UsageClient
+from synapse_core.usage import SnapshotUsageClient
 
 logger = logging.getLogger(__name__)
 
@@ -347,7 +347,7 @@ def main() -> int:
                 logger.warning("replay bubble send failed: %s", e)
                 break
 
-    usage_client = UsageClient()
+    usage_client = SnapshotUsageClient()
     _MARROW_PY = os.environ.get(
         "MARROW_PYTHON",
         str(Path.home() / "CC-Lab/marrow/.venv/bin/python"),
