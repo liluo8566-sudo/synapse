@@ -38,6 +38,7 @@ from .split import (
 from synapse_core.state import BridgeState, remember_resolved_model
 from synapse_core.text_clean import strip_tool_xml
 from synapse_core.translate import default_translate_cmd, needs_translation, translate_sync
+from synapse_core.usage import save_snapshot_from_rate_limit_event
 from .typing_ping import TypingPing
 
 logger = logging.getLogger(__name__)
@@ -1043,6 +1044,7 @@ class MainLoop:
             elif t == "rate_limit_event":
                 info = ev.get("rate_limit_info")
                 self.state.rate_limit_info = info if isinstance(info, dict) else ev
+                save_snapshot_from_rate_limit_event(ev)
             elif t == "result":
                 usage = ev.get("usage")
                 if isinstance(usage, dict):
@@ -1249,7 +1251,9 @@ class MainLoop:
             return True
         if _is_unsolicited_first_event(ev) or is_turn_event(ev):
             return False
-        if ev.get("type") == "system" and ev.get("subtype") == "init":
+        if ev.get("type") == "rate_limit_event":
+            save_snapshot_from_rate_limit_event(ev)
+        elif ev.get("type") == "system" and ev.get("subtype") == "init":
             self._apply_init_event(ev)
             logger.info(
                 "idle listener: consumed spawn handshake (sid=%s)",

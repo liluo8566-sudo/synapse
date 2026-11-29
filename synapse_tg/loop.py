@@ -36,6 +36,7 @@ from synapse_core.providers.errors import ProviderDeadError
 from synapse_core.state import BridgeState, remember_resolved_model
 from synapse_core.text_clean import strip_tool_xml
 from synapse_core.translate import default_translate_cmd, needs_translation, translate
+from synapse_core.usage import save_snapshot_from_rate_limit_event
 
 from .media.inbound import (
     build_read_instruction,
@@ -868,6 +869,8 @@ class TgLoop:
                         txt = d.get("thinking")
                         if isinstance(txt, str) and txt:
                             thinking_chunks.append(txt)
+            elif t_type == "rate_limit_event":
+                save_snapshot_from_rate_limit_event(ev)
             elif t_type == "result":
                 usage = ev.get("usage")
                 if isinstance(usage, dict):
@@ -960,7 +963,9 @@ class TgLoop:
             return True
         if _is_unsolicited_first_event(ev) or is_turn_event(ev):
             return False
-        if ev.get("type") == "system" and ev.get("subtype") == "init":
+        if ev.get("type") == "rate_limit_event":
+            save_snapshot_from_rate_limit_event(ev)
+        elif ev.get("type") == "system" and ev.get("subtype") == "init":
             self._handle_init_event(ev)
             logger.info(
                 "idle listener: consumed spawn handshake (sid=%s)",

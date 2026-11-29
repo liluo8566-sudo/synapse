@@ -20,13 +20,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -153,6 +155,36 @@ class SnapshotUsageClient:
         )
 
 
+def save_snapshot_from_rate_limit_event(
+    event: dict,
+    *,
+    path: Path = SNAPSHOT_PATH,
+    clock: Callable[[], float] = time.time,
+) -> None:
+    """Write the statusline snapshot from a cc rate_limit_event. Never raises.
+
+    Event utilization is a fraction (0.49 = 49%); resetsAt is epoch seconds.
+    """
+    try:
+        now = int(clock())
+        windows = _rate_limit_info(event).get("unifiedWindows")
+        payload: dict = {}
+        if isinstance(windows, dict):
+            for key in ("five_hour", "seven_day"):
+                window = _event_window(windows.get(key))
+                if window is not None:
+                    payload[key] = window
+        if not payload:
+            return
+        existing = _read_captured_unix(path)
+        if existing is not None and existing >= now:
+            return
+        payload["captured_at"] = datetime.fromtimestamp(now, tz=UTC).isoformat()
+        _write_json_atomic(path, payload)
+    except Exception as e:
+        logger.warning("usage snapshot: write from rate_limit_event failed: %s", e)
+
+
 # ── helpers ──────────────────────────────────────────────────────────
 
 
@@ -223,6 +255,49 @@ def _reset_pct(pct: float | None, resets_at_unix: int | None, now: float) -> flo
     if resets_at_unix is not None and resets_at_unix <= now:
         return 0.0
     return pct
+
+
+def _rate_limit_info(event: dict) -> dict:
+    nested = event.get("rate_limit_info")
+    return nested if isinstance(nested, dict) else event
+
+
+def _finite_num(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _event_window(window: object) -> dict | None:
+    if not isinstance(window, dict):
+        return None
+    util = _finite_num(window.get("utilization"))
+    if util is None:
+        return None
+    out: dict = {"utilization": util * 100}
+    resets = _finite_num(window.get("resetsAt"))
+    if resets is not None:
+        out["resets_at"] = datetime.fromtimestamp(int(resets), tz=UTC).isoformat()
+    return out
+
+
+def _read_captured_unix(path: Path) -> int | None:
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return _iso_unix(data.get("captured_at")) if isinstance(data, dict) else None
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload))
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _load_token() -> str | None:

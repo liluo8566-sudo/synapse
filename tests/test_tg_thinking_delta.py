@@ -143,3 +143,38 @@ def test_no_thinking_deltas_yields_empty_thinking(tmp_path, monkeypatch):
     text, thinking = _stream(loop, bot, provider, monkeypatch)
     assert text == "reply text"
     assert thinking == ""
+
+
+# ── rate_limit_event feeds the usage snapshot ─────────────────────
+
+_RATE_LIMIT_EVENT = {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {}}}
+
+
+def test_rate_limit_event_in_turn_saves_snapshot(tmp_path, monkeypatch):
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        "synapse_tg.loop.save_snapshot_from_rate_limit_event",
+        lambda ev: saved.append(ev),
+    )
+    loop = _loop(tmp_path)
+    turn = [
+        {"type": "system", "subtype": "init", "session_id": "sid-x"},
+        {"type": "assistant", "message": {
+            "content": [{"type": "text", "text": "hi"}], "usage": {"output_tokens": 1}}},
+        _RATE_LIMIT_EVENT,
+        {"type": "result", "result": "hi"},
+    ]
+    text, _ = _stream(loop, FakeBot(), ScriptedProvider([turn]), monkeypatch)
+    assert text == "hi"
+    assert saved == [_RATE_LIMIT_EVENT]
+
+
+def test_rate_limit_event_when_idle_saves_snapshot(tmp_path, monkeypatch):
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        "synapse_tg.loop.save_snapshot_from_rate_limit_event",
+        lambda ev: saved.append(ev),
+    )
+    loop = _loop(tmp_path)
+    assert loop._consume_non_turn_line(_RATE_LIMIT_EVENT) is True
+    assert saved == [_RATE_LIMIT_EVENT]

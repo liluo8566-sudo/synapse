@@ -8,7 +8,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from synapse_core.usage import USAGE_URL, SnapshotUsageClient, Usage, UsageClient
+from synapse_core.usage import (
+    USAGE_URL,
+    SnapshotUsageClient,
+    Usage,
+    UsageClient,
+    save_snapshot_from_rate_limit_event,
+)
 
 _SAMPLE_BODY = json.dumps(
     {
@@ -305,3 +311,136 @@ def test_snapshot_captured_at_parsing(tmp_path, captured_at, expected) -> None:
     assert usage is not None
     assert usage.captured_at_unix == expected
     assert usage.five_hour_pct == 5.0
+
+
+# ── save_snapshot_from_rate_limit_event ───────────────────────────
+
+_EVENT_NOW = _unix(2026, 11, 29, 13, 14, 5) + 0.7  # captured_at truncates to seconds
+_EVENT = {
+    "type": "rate_limit_event",
+    "rate_limit_info": {
+        "status": "allowed",
+        "resetsAt": 1795968600,
+        "rateLimitType": "five_hour",
+        "unifiedWindows": {
+            "five_hour": {"utilization": 0.49, "resetsAt": 1795968600, "status": "allowed"},
+            "seven_day": {"utilization": 0.22, "resetsAt": 1796464800, "status": "allowed"},
+        },
+    },
+    "uuid": "u-1",
+    "session_id": "s-1",
+}
+_EVENT_SNAPSHOT = {
+    "five_hour": {"utilization": 49.0, "resets_at": "2026-11-29T16:10:00+00:00"},
+    "seven_day": {"utilization": 22.0, "resets_at": "2026-12-05T10:00:00+00:00"},
+    "captured_at": "2026-11-29T13:14:05+00:00",
+}
+
+
+def test_event_writes_percent_iso_resets_and_capture_time(tmp_path) -> None:
+    path = tmp_path / "state" / "rl.json"
+    save_snapshot_from_rate_limit_event(_EVENT, path=path, clock=lambda: _EVENT_NOW)
+    assert json.loads(path.read_text()) == _EVENT_SNAPSHOT
+
+
+def test_event_flat_info_dict_accepted(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    save_snapshot_from_rate_limit_event(
+        _EVENT["rate_limit_info"], path=path, clock=lambda: _EVENT_NOW
+    )
+    assert json.loads(path.read_text()) == _EVENT_SNAPSHOT
+
+
+def test_event_missing_unified_windows_writes_nothing(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    save_snapshot_from_rate_limit_event(
+        {"rate_limit_info": {"resetsAt": 1795968600, "rateLimitType": "five_hour"}},
+        path=path,
+        clock=lambda: _EVENT_NOW,
+    )
+    assert not path.exists()
+
+
+def test_event_partial_windows(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    event = {
+        "unifiedWindows": {
+            "five_hour": {"status": "allowed"},  # no utilization: unusable
+            "seven_day": {"utilization": 0.5},  # no resetsAt: no resets_at key
+        }
+    }
+    save_snapshot_from_rate_limit_event(event, path=path, clock=lambda: _EVENT_NOW)
+    assert json.loads(path.read_text()) == {
+        "seven_day": {"utilization": 50.0},
+        "captured_at": "2026-11-29T13:14:05+00:00",
+    }
+
+
+@pytest.mark.parametrize("util", [True, False, "0.5", None])
+def test_event_unusable_utilization_writes_nothing(tmp_path, util) -> None:
+    path = tmp_path / "rl.json"
+    event = {
+        "unifiedWindows": {
+            "five_hour": {"utilization": util},
+            "seven_day": {"utilization": util},
+        }
+    }
+    save_snapshot_from_rate_limit_event(event, path=path, clock=lambda: _EVENT_NOW)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "existing_captured_at",
+    ["2026-11-29T13:14:05+00:00", "2026-11-29T13:15:00+00:00"],  # same second, future
+)
+def test_freshness_guard_keeps_same_or_newer_file(tmp_path, existing_captured_at) -> None:
+    path = tmp_path / "rl.json"
+    existing = {"five_hour": {"utilization": 10.0}, "captured_at": existing_captured_at}
+    path.write_text(json.dumps(existing))
+    save_snapshot_from_rate_limit_event(_EVENT, path=path, clock=lambda: _EVENT_NOW)
+    assert json.loads(path.read_text()) == existing
+
+
+def test_freshness_guard_overwrites_older_file(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text(
+        json.dumps({"five_hour": {"utilization": 10.0}, "captured_at": "2026-11-29T13:13:05+00:00"})
+    )
+    save_snapshot_from_rate_limit_event(_EVENT, path=path, clock=lambda: _EVENT_NOW)
+    assert json.loads(path.read_text()) == _EVENT_SNAPSHOT
+
+
+def test_corrupt_existing_file_is_overwritten(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    path.write_text("{garbage")
+    save_snapshot_from_rate_limit_event(_EVENT, path=path, clock=lambda: _EVENT_NOW)
+    assert json.loads(path.read_text()) == _EVENT_SNAPSHOT
+
+
+def test_write_leaves_no_tmp_file(tmp_path) -> None:
+    path = tmp_path / "rl.json"
+    save_snapshot_from_rate_limit_event(_EVENT, path=path, clock=lambda: _EVENT_NOW)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["rl.json"]
+
+
+def test_failed_replace_keeps_old_file_and_no_tmp(tmp_path, monkeypatch, caplog) -> None:
+    path = tmp_path / "rl.json"
+    old = {"five_hour": {"utilization": 10.0}, "captured_at": "2026-11-29T13:00:00+00:00"}
+    path.write_text(json.dumps(old))
+
+    def boom(_src, _dst):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr("synapse_core.usage.os.replace", boom)
+    with caplog.at_level(logging.WARNING, logger="synapse_core.usage"):
+        save_snapshot_from_rate_limit_event(_EVENT, path=path, clock=lambda: _EVENT_NOW)
+    assert json.loads(path.read_text()) == old
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["rl.json"]
+    assert any("write from rate_limit_event failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("event", [None, "not a dict", {"rate_limit_info": "x", "unifiedWindows": "no"}])
+def test_event_never_raises(tmp_path, event) -> None:
+    path = tmp_path / "rl.json"
+    save_snapshot_from_rate_limit_event(event, path=path, clock=lambda: _EVENT_NOW)
+    assert not path.exists()
