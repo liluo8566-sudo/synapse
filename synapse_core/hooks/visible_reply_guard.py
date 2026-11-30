@@ -17,8 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -27,21 +26,17 @@ from synapse_core.text_filters import strip_html_comments
 DEFAULT_REPLY_GUARD_NUDGE = (
     "[bridge] Nothing visible reached the user this turn - HTML comments are "
     "stripped before delivery. If you meant to say something to the user, write "
-    "it now as plain text. If staying silent was intended, just end the turn again."
+    "it now as plain text. If staying silent was intended, end the turn with only "
+    "an HTML comment and no explanation."
 )
 
 _NUDGE_ENV = "SYNAPSE_REPLY_GUARD_NUDGE"
 _SKIP_ENV = "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES"
-# Only used when the payload lacks last_assistant_message (older cc): the final
-# message reaches the transcript a moment after Stop fires. ~1s total at most.
-_FLUSH_TRIES = 4
-_FLUSH_GAP_S = 0.25
 
 
 class _Turn(NamedTuple):
     prompt: str  # text of the user prompt that opened the turn
     texts: list[str]  # main-thread assistant text blocks after it, in order
-    newest: str  # type of the newest main-thread message entry in the file
 
 
 def _lines_reverse(path: Path, chunk: int = 1 << 20) -> Iterator[bytes]:
@@ -85,7 +80,7 @@ def _text_blocks(content: Any) -> list[str]:
 
 
 def _is_user_prompt(entry: dict[str, Any]) -> bool:
-    if entry.get("type") != "user" or entry.get("isSidechain") or entry.get("isMeta"):
+    if entry.get("type") != "user":
         return False
     content = _content(entry)
     if isinstance(content, str):
@@ -104,19 +99,14 @@ def _scan_turn(path: Path) -> _Turn | None:
     """The current turn is every entry after the last real user prompt.
     None when no prompt is found or the transcript cannot be read."""
     chunks: list[list[str]] = []  # newest first
-    newest: str | None = None
     try:
         for entry in _entries_reverse(path):
-            etype = entry.get("type")
-            if etype not in ("user", "assistant"):
-                continue
             if entry.get("isMeta") or entry.get("isSidechain"):
                 continue
-            newest = newest or etype
-            if etype == "user" and _is_user_prompt(entry):
+            if _is_user_prompt(entry):
                 texts = [t for chunk in reversed(chunks) for t in chunk]
-                return _Turn(_prompt_text(entry), texts, newest)
-            if etype == "assistant":
+                return _Turn(_prompt_text(entry), texts)
+            if entry.get("type") == "assistant":
                 chunks.append(_text_blocks(_content(entry)))
     except OSError:
         return None
@@ -140,40 +130,23 @@ def _has_visible_text(texts: list[str]) -> bool:
     return bool(strip_html_comments("\n".join(texts)))
 
 
-def decide(
-    payload: Mapping[str, Any],
-    env: Mapping[str, str],
-    *,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, str] | None:
+def decide(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, str] | None:
     """Block decision for this Stop, or None to let the turn end."""
     nudge = env.get(_NUDGE_ENV, "")
     if not nudge.strip() or payload.get("stop_hook_active"):
+        return None
+    # cc always sends the final message; without it the turn cannot be judged.
+    last = payload.get("last_assistant_message")
+    if not isinstance(last, str):
         return None
     skip = _skip_prefixes(env.get(_SKIP_ENV, ""))
     path = payload.get("transcript_path")
     if skip is None or not isinstance(path, str) or not path:
         return None
-    transcript = Path(path).expanduser()
-    turn = _scan_turn(transcript)
+    turn = _scan_turn(Path(path).expanduser())
     if turn is None or any(turn.prompt.startswith(p) for p in skip):
         return None
-    texts = turn.texts
-    if "last_assistant_message" in payload:
-        # Final message comes straight from cc, so it is never stuck in a flush.
-        last = payload["last_assistant_message"]
-        if isinstance(last, str):
-            texts = [*texts, last]
-    else:
-        for _ in range(_FLUSH_TRIES):
-            if turn.newest == "assistant" or _has_visible_text(texts):
-                break
-            sleep(_FLUSH_GAP_S)
-            turn = _scan_turn(transcript)
-            if turn is None:
-                return None
-            texts = turn.texts
-    if _has_visible_text(texts):
+    if _has_visible_text([*turn.texts, last]):
         return None
     return {"decision": "block", "reason": nudge}
 

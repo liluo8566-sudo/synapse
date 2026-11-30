@@ -15,19 +15,6 @@ ENV = {"SYNAPSE_REPLY_GUARD_NUDGE": NUDGE}
 BLOCK = {"decision": "block", "reason": NUDGE}
 
 
-class _Sleeps:
-    """Records sleep calls; optional side effect runs on each call."""
-
-    def __init__(self, on_sleep=None):
-        self.calls: list[float] = []
-        self._on_sleep = on_sleep
-
-    def __call__(self, seconds: float) -> None:
-        self.calls.append(seconds)
-        if self._on_sleep is not None:
-            self._on_sleep()
-
-
 def _user(text: str, **extra) -> dict:
     return {"type": "user", "message": {"role": "user", "content": text}, **extra}
 
@@ -81,10 +68,8 @@ def test_comment_only_turn_blocks(tmp_path):
         tmp_path,
         [_user("hi"), _asst(_think(), msg_id="m1"), _asst(_text("<!-- 22:25 -->"), msg_id="m1")],
     )
-    sleeps = _Sleeps()
-    out = decide(_payload(path, last_assistant_message="<!-- 22:25 -->"), ENV, sleep=sleeps)
+    out = decide(_payload(path, last_assistant_message="<!-- 22:25 -->"), ENV)
     assert out == BLOCK
-    assert sleeps.calls == []
 
 
 def test_real_text_in_transcript_is_no_op(tmp_path):
@@ -98,12 +83,9 @@ def test_final_text_only_in_payload_is_seen(tmp_path):
     assert decide(_payload(path, last_assistant_message="real reply"), ENV) is None
 
 
-def test_thinking_only_turn_blocks_without_waiting(tmp_path):
+def test_thinking_only_turn_blocks(tmp_path):
     path = _transcript(tmp_path, [_user("hi"), _asst(_think())])
-    sleeps = _Sleeps()
-    out = decide(_payload(path, last_assistant_message=""), ENV, sleep=sleeps)
-    assert out == BLOCK
-    assert sleeps.calls == []
+    assert decide(_payload(path, last_assistant_message=""), ENV) == BLOCK
 
 
 def test_stop_hook_active_is_no_op(tmp_path):
@@ -250,32 +232,15 @@ def test_partial_trailing_line_is_tolerated(tmp_path):
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
 
 
-def test_flush_fallback_sees_late_final_message(tmp_path):
-    # Older cc without last_assistant_message: the final text lands after Stop.
-    path = _transcript(tmp_path, [_user("hi"), _asst(_think()), _tool_result_user()])
-
-    def land_final_message() -> None:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(_asst(_text("late visible reply"))) + "\n")
-
-    sleeps = _Sleeps(on_sleep=land_final_message)
-    assert decide(_payload(path), ENV, sleep=sleeps) is None
-    assert len(sleeps.calls) == 1
-
-
-def test_flush_fallback_gives_up_within_cap(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _tool_result_user()])
-    sleeps = _Sleeps()
-    assert decide(_payload(path), ENV, sleep=sleeps) == BLOCK
-    assert len(sleeps.calls) == guard._FLUSH_TRIES
-    assert sum(sleeps.calls) <= 1.0
-
-
-def test_null_last_message_does_not_wait(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _tool_result_user()])
-    sleeps = _Sleeps()
-    assert decide(_payload(path, last_assistant_message=None), ENV, sleep=sleeps) == BLOCK
-    assert sleeps.calls == []
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"last_assistant_message": None}, {"last_assistant_message": 7}],
+)
+def test_missing_or_non_str_last_message_is_no_op(tmp_path, extra):
+    # Would block on the transcript alone (comment-only turn); cc always sends
+    # the string, so anything else means no judgement.
+    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
+    assert decide(_payload(path, **extra), ENV) is None
 
 
 @pytest.mark.parametrize("chunk", range(1, 40))
