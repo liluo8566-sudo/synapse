@@ -7,6 +7,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from synapse_core.hooks.visible_reply_guard import DEFAULT_REPLY_GUARD_NUDGE
 from synapse_core.translate import DEFAULT_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,9 @@ class TgConfig:
     # Per-turn OUTPUT token brake: interrupt a runaway turn instead of burning
     # quota. 0 or negative disables.
     turn_output_cap: int = 20000
+    # Stop-hook nudge for a turn that ends with nothing visible (see
+    # synapse_core.hooks.visible_reply_guard). Empty string = guard off.
+    reply_guard_nudge: str = DEFAULT_REPLY_GUARD_NUDGE
     # Storm guard: more than this many unsolicited (background-task) turns
     # delivered within one lock-hold raises a marrow alert. 0 disables.
     unsolicited_storm_cap: int = 5
@@ -240,6 +244,13 @@ class TgConfig:
             logger.warning("marrow config read failed (%s) — shell off", e)
         return []
 
+    def reply_guard_skip_prefixes(self) -> list[str]:
+        """Literal head of group_meta_template (text before the first `{`).
+        Group prompts starting with it are exempt from the reply guard, since
+        group chats are silent by design. Empty template = no exemption."""
+        head = self.group_meta_template.split("{", 1)[0]
+        return [head] if head else []
+
     def shell_active(self) -> bool:
         """shell_enabled AND `shell_id` listed in marrow's [cortex].shells.
         Unresolvable -> shell off (standalone-synapse fallback)."""
@@ -407,6 +418,8 @@ def load_config(path: Path | None = None) -> TgConfig:
         cap = provider.get("turn_output_cap")
         if isinstance(cap, int) and not isinstance(cap, bool):
             cfg.turn_output_cap = cap
+        if isinstance(provider.get("reply_guard_nudge"), str):
+            cfg.reply_guard_nudge = provider["reply_guard_nudge"]
         storm = provider.get("unsolicited_storm_cap")
         if isinstance(storm, int) and not isinstance(storm, bool) and storm >= 0:
             cfg.unsolicited_storm_cap = storm

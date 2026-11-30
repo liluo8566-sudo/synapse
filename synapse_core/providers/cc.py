@@ -193,6 +193,8 @@ class ClaudeCodeProvider(Provider):
         idle_hard_s: float = _DEFAULT_IDLE_HARD_S,
         tool_idle_hard_s: float = _DEFAULT_TOOL_IDLE_HARD_S,
         turn_output_cap: int = _DEFAULT_TURN_OUTPUT_CAP,
+        reply_guard_nudge: str = "",
+        reply_guard_skip_prefixes: list[str] = (),
     ) -> None:
         self.model = model
         self.resume_sid = resume_sid
@@ -214,6 +216,10 @@ class ClaudeCodeProvider(Provider):
         self.idle_hard_s = idle_hard_s
         self.tool_idle_hard_s = tool_idle_hard_s
         self.turn_output_cap = turn_output_cap
+        # Visible-reply Stop hook (synapse_core.hooks.visible_reply_guard) reads
+        # these from the spawn env. Empty nudge = guard off.
+        self.reply_guard_nudge = reply_guard_nudge
+        self.reply_guard_skip_prefixes = list(reply_guard_skip_prefixes)
         self.process: subprocess.Popen[str] | None = None
         self.alive: bool = False
         self.session_id: str | None = None
@@ -303,6 +309,9 @@ class ClaudeCodeProvider(Provider):
         # Channel marker — the channel_marker hook reads this and prepends
         # the active channel to the user prompt.
         merged["MARROW_CHANNEL"] = self.channel
+        # Always set (even empty) so an inherited parent value cannot re-enable the guard.
+        merged["SYNAPSE_REPLY_GUARD_NUDGE"] = self.reply_guard_nudge
+        merged["SYNAPSE_REPLY_GUARD_SKIP_PREFIXES"] = json.dumps(self.reply_guard_skip_prefixes)
         try:
             self.process = subprocess.Popen(
                 self._build_cmd(),

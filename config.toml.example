@@ -164,6 +164,9 @@ cc_projects_dir = ""
 # Storm guard: more than this many unsolicited (background-task) turns
 # delivered within one lock-hold raises a bridge_turn_storm alert. 0 disables.
 unsolicited_storm_cap = 5
+# Nudge sent once (Stop hook) when a turn ends with nothing visible to the user.
+# Unset = built-in English nudge; empty string = guard off.
+# reply_guard_nudge = ""
 # Files whose contents REPLACE claude's default system prompt (--system-prompt)
 # instead of appending to it. Concatenated in list order; bridge protocol
 # prompts (quote/media/bubble/etc) are appended after. Empty = unchanged (append).

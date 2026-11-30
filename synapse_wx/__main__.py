@@ -275,6 +275,7 @@ def main() -> int:
             idle_hard_s=cfg.idle_hard_s,
             tool_idle_hard_s=cfg.tool_idle_hard_s,
             turn_output_cap=cfg.turn_output_cap,
+            reply_guard_nudge=cfg.reply_guard_nudge,
         )
 
     main_loop = MainLoop(

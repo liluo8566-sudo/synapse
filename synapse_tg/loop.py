@@ -643,6 +643,8 @@ class TgLoop:
             idle_hard_s=cfg.idle_hard_s,
             tool_idle_hard_s=cfg.tool_idle_hard_s,
             turn_output_cap=cfg.turn_output_cap,
+            reply_guard_nudge=cfg.reply_guard_nudge,
+            reply_guard_skip_prefixes=cfg.reply_guard_skip_prefixes(),
             # Cortex shell id — marrow reads MARROW_CORTEX to decide whether
             # this resident gets the cortex tools/hooks (T8). Gate: T7 single
             # source (marrow's [cortex].shells), no local enable flag.
