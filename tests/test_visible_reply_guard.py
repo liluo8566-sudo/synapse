@@ -45,6 +45,24 @@ def _think(t: str = "hidden") -> dict:
     return {"type": "thinking", "thinking": t}
 
 
+def _tool_use() -> dict:
+    return {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}
+
+
+def _stranded(msg_id: str = "s1", **extra) -> list[dict]:
+    """The lost-reply shape: one API message with two thinking blocks and a
+    tool call, one JSONL line per block."""
+    return [
+        _asst(_think("reply drafted here"), msg_id=msg_id, **extra),
+        _asst(_think("more"), msg_id=msg_id, **extra),
+        _asst(_tool_use(), msg_id=msg_id, **extra),
+    ]
+
+
+def _lost_reply_turn(prompt: str = "hi", final: str = "<!-- x -->") -> list[dict]:
+    return [_user(prompt), *_stranded(), _tool_result_user(), _asst(_text(final), msg_id="m2")]
+
+
 def _transcript(tmp_path: Path, entries: list[dict], tail: str = "") -> str:
     path = tmp_path / "session.jsonl"
     body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
@@ -63,13 +81,16 @@ def _payload(path: str, **extra) -> dict:
     return base
 
 
-def test_comment_only_turn_blocks(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [_user("hi"), _asst(_think(), msg_id="m1"), _asst(_text("<!-- 22:25 -->"), msg_id="m1")],
-    )
-    out = decide(_payload(path, last_assistant_message="<!-- 22:25 -->"), ENV)
-    assert out == BLOCK
+def test_lost_reply_shape_with_nothing_visible_blocks(tmp_path):
+    path = _transcript(tmp_path, _lost_reply_turn(final="<!-- 22:25 -->"))
+    assert decide(_payload(path, last_assistant_message="<!-- 22:25 -->"), ENV) == BLOCK
+
+
+@pytest.mark.parametrize("last", ["", "<!-- x -->"])
+def test_lost_reply_shape_with_thinking_only_final_blocks(tmp_path, last):
+    entries = [_user("hi"), *_stranded(), _tool_result_user(), _asst(_think(), msg_id="m2")]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message=last), ENV) == BLOCK
 
 
 def test_real_text_in_transcript_is_no_op(tmp_path):
@@ -77,19 +98,170 @@ def test_real_text_in_transcript_is_no_op(tmp_path):
     assert decide(_payload(path, last_assistant_message="hello there"), ENV) is None
 
 
-def test_final_text_only_in_payload_is_seen(tmp_path):
-    # Flush race: the final message is not on disk yet; the payload carries it.
-    path = _transcript(tmp_path, [_user("hi"), _asst(_think()), _tool_result_user()])
+def test_visible_text_only_in_last_message_is_no_op(tmp_path):
+    path = _transcript(tmp_path, [_user("hi"), *_stranded(), _tool_result_user()])
     assert decide(_payload(path, last_assistant_message="real reply"), ENV) is None
 
 
-def test_thinking_only_turn_blocks(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _asst(_think())])
-    assert decide(_payload(path, last_assistant_message=""), ENV) == BLOCK
+def test_single_thinking_with_tool_is_no_op(tmp_path):
+    entries = [
+        _user("hi"),
+        _asst(_think("a"), msg_id="m1"),
+        _asst(_tool_use(), msg_id="m1"),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_text_block_in_same_message_is_no_op(tmp_path):
+    entries = [
+        _user("hi"),
+        _asst(_think("a"), msg_id="m1"),
+        _asst(_think("b"), msg_id="m1"),
+        _asst(_text("<!-- y -->"), msg_id="m1"),
+        _asst(_tool_use(), msg_id="m1"),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_double_thinking_without_tool_is_no_op(tmp_path):
+    entries = [
+        _user("hi"),
+        _asst(_think("a"), msg_id="m1"),
+        _asst(_think("b"), msg_id="m1"),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_thinking_and_tool_split_across_messages_is_no_op(tmp_path):
+    # Grouping is by message.id: thinking in m1 and the tool call in m2 are not one message.
+    entries = [
+        _user("hi"),
+        _asst(_think("a"), msg_id="m1"),
+        _asst(_think("b"), msg_id="m2"),
+        _asst(_tool_use(), msg_id="m2"),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m3"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_lines_of_one_message_group_by_id_across_gaps(tmp_path):
+    entries = [
+        _user("hi"),
+        _asst(_think("a"), msg_id="m1"),
+        _asst(_tool_use(), msg_id="m1"),
+        _asst(_think("b"), msg_id="m1"),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+
+
+@pytest.mark.parametrize("visible_first", [True, False])
+def test_visible_text_elsewhere_in_turn_is_no_op(tmp_path, visible_first):
+    if visible_first:
+        entries = [_user("hi"), _asst(_text("visible reply"), msg_id="m0"), *_stranded()]
+        entries += [_tool_result_user(), _asst(_text("<!-- x -->"), msg_id="m2")]
+    else:
+        entries = [_user("hi"), *_stranded(), _tool_result_user()]
+        entries.append(_asst(_text("visible reply"), msg_id="m2"))
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_lost_shape_in_earlier_turn_does_not_count(tmp_path):
+    entries = [
+        _user("old"),
+        *_stranded(),
+        _tool_result_user(),
+        _asst(_text("old reply"), msg_id="m3"),
+        _user("new"),
+        _asst(_text("<!-- x -->"), msg_id="m4"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_earlier_visible_text_does_not_count_for_current_turn(tmp_path):
+    entries = [
+        _user("old"),
+        _asst(_text("old reply"), msg_id="m0"),
+        _user("new"),
+        *_stranded(msg_id="s2"),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+
+
+def test_sidechain_lost_shape_does_not_count(tmp_path):
+    entries = [_user("hi"), *_stranded(isSidechain=True), _asst(_text("<!-- x -->"), msg_id="m2")]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
+
+
+def test_sidechain_text_is_ignored(tmp_path):
+    entries = [
+        _user("hi"),
+        *_stranded(),
+        _tool_result_user(),
+        _asst(_text("subagent says something"), isSidechain=True, msg_id="s9"),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+
+
+def test_meta_and_sidechain_user_entries_are_not_turn_boundary(tmp_path):
+    entries = [
+        _user("hi"),
+        *_stranded(),
+        {
+            "type": "user",
+            "isMeta": True,
+            "message": {"role": "user", "content": "[Image: original 10x10]"},
+        },
+        _user("subagent prompt", isSidechain=True),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+
+
+def test_tool_result_is_not_turn_boundary(tmp_path):
+    path = _transcript(tmp_path, _lost_reply_turn())
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+
+
+def test_list_content_prompt_counts_as_boundary(tmp_path):
+    entries = [
+        _user("old visible"),
+        _asst(_text("old visible reply"), msg_id="m0"),
+        {
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": "new prompt"}]},
+        },
+        *_stranded(),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
 
 
 def test_stop_hook_active_is_no_op(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
+    path = _transcript(tmp_path, _lost_reply_turn())
     payload = _payload(path, stop_hook_active=True, last_assistant_message="<!-- x -->")
     assert decide(payload, ENV) is None
 
@@ -99,109 +271,45 @@ def test_stop_hook_active_is_no_op(tmp_path):
     [{}, {"SYNAPSE_REPLY_GUARD_NUDGE": ""}, {"SYNAPSE_REPLY_GUARD_NUDGE": "   "}],
 )
 def test_nudge_env_unset_or_blank_is_no_op(tmp_path, env):
-    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
+    path = _transcript(tmp_path, _lost_reply_turn())
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), env) is None
 
 
 def test_group_prefix_prompt_is_skipped(tmp_path):
-    path = _transcript(tmp_path, [_user("[群:Room from:A(1)] hi"), _asst(_text("<!-- x -->"))])
+    path = _transcript(tmp_path, _lost_reply_turn(prompt="[群:Room from:A(1)] hi"))
     env = {**ENV, "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES": json.dumps(["[群:"])}
-    payload = _payload(path, last_assistant_message="<!-- x -->")
-    assert decide(payload, env) is None
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), env) is None
 
 
 def test_non_matching_prefix_still_blocks(tmp_path):
-    path = _transcript(tmp_path, [_user("[私聊:A] hi"), _asst(_text("<!-- x -->"))])
+    path = _transcript(tmp_path, _lost_reply_turn(prompt="[私聊:A] hi"))
     env = {**ENV, "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES": json.dumps(["[群:"])}
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), env) == BLOCK
 
 
 def test_empty_prefix_entries_do_not_exempt_everything(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
+    path = _transcript(tmp_path, _lost_reply_turn())
     env = {**ENV, "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES": json.dumps(["", "[群:"])}
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), env) == BLOCK
 
 
 def test_malformed_skip_env_is_no_op(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
+    path = _transcript(tmp_path, _lost_reply_turn())
     env = {**ENV, "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES": "[not json"}
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), env) is None
 
 
-def test_tool_result_is_not_turn_boundary(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [
-            _user("hi"),
-            _asst(_text("visible reply"), msg_id="m1"),
-            _tool_result_user(),
-            _asst(_text("<!-- x -->"), msg_id="m2"),
-        ],
-    )
-    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
-
-
-def test_meta_and_sidechain_user_entries_are_not_turn_boundary(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [
-            _user("hi"),
-            _asst(_text("visible reply"), msg_id="m1"),
-            {
-                "type": "user",
-                "isMeta": True,
-                "message": {"role": "user", "content": "[Image: original 10x10]"},
-            },
-            _user("subagent prompt", isSidechain=True),
-            _asst(_text("<!-- x -->"), msg_id="m2"),
-        ],
-    )
-    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
-
-
-def test_sidechain_text_is_ignored(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [
-            _user("hi"),
-            _asst(_text("subagent says something"), isSidechain=True, msg_id="s1"),
-            _asst(_text("<!-- x -->"), msg_id="m1"),
-        ],
-    )
-    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
-
-
-def test_text_from_earlier_turn_does_not_count(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [
-            _user("old prompt"),
-            _asst(_text("old visible reply"), msg_id="m0"),
-            _user("new prompt"),
-            _asst(_text("<!-- x -->"), msg_id="m1"),
-        ],
-    )
-    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
-
-
-def test_list_content_prompt_counts_as_boundary(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [
-            _user("old visible"),
-            _asst(_text("old visible reply"), msg_id="m0"),
-            {
-                "type": "user",
-                "message": {"role": "user", "content": [{"type": "text", "text": "new prompt"}]},
-            },
-            _asst(_text("<!-- x -->"), msg_id="m1"),
-        ],
-    )
-    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"last_assistant_message": None}, {"last_assistant_message": 7}],
+)
+def test_missing_or_non_str_last_message_is_no_op(tmp_path, extra):
+    path = _transcript(tmp_path, _lost_reply_turn())
+    assert decide(_payload(path, **extra), ENV) is None
 
 
 def test_no_prompt_in_transcript_is_no_op(tmp_path):
-    path = _transcript(tmp_path, [_asst(_text("orphan reply"))])
+    path = _transcript(tmp_path, [*_stranded(), _asst(_text("orphan reply"))])
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) is None
 
 
@@ -224,23 +332,8 @@ def test_bad_transcript_path_is_no_op(bad_path):
 
 
 def test_partial_trailing_line_is_tolerated(tmp_path):
-    path = _transcript(
-        tmp_path,
-        [_user("hi"), _asst(_text("<!-- x -->"))],
-        tail='{"type": "assi',
-    )
+    path = _transcript(tmp_path, _lost_reply_turn(), tail='{"type": "assi')
     assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [{}, {"last_assistant_message": None}, {"last_assistant_message": 7}],
-)
-def test_missing_or_non_str_last_message_is_no_op(tmp_path, extra):
-    # Would block on the transcript alone (comment-only turn); cc always sends
-    # the string, so anything else means no judgement.
-    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
-    assert decide(_payload(path, **extra), ENV) is None
 
 
 @pytest.mark.parametrize("chunk", range(1, 40))
@@ -271,8 +364,8 @@ def _run_hook(stdin: str, env: dict[str, str]) -> subprocess.CompletedProcess:
     )
 
 
-def test_entrypoint_blocks_comment_only_turn(tmp_path):
-    path = _transcript(tmp_path, [_user("hi"), _asst(_text("<!-- x -->"))])
+def test_entrypoint_blocks_lost_reply_turn(tmp_path):
+    path = _transcript(tmp_path, _lost_reply_turn())
     stdin = json.dumps(_payload(path, last_assistant_message="<!-- x -->"))
     proc = _run_hook(stdin, ENV)
     assert proc.returncode == 0

@@ -1,10 +1,16 @@
 """Stop hook: keep a bridge turn from ending with nothing visible.
 
 Bridge channels (tg, wx) deliver only text that survives HTML-comment
-stripping. When a turn ends with a comment-only reply, the bridge sends
-nothing, and Claude Code's empty-turn nudge does not fire because the comment
-counts as text. This hook blocks such a Stop once, so the model either writes
-its reply or ends the turn silently again (stop_hook_active then lets it end).
+stripping. The lost-reply shape: the model writes its reply into thinking
+blocks of an API message that also calls a tool, then the turn ends with a
+comment-only reply. The bridge sends nothing, and Claude Code's empty-turn
+nudge does not fire because the comment counts as text.
+
+This hook blocks such a Stop once, only when the turn shows that shape (an API
+message with two or more thinking blocks, no text, and a tool call) and no
+visible text. The model then writes its reply or ends the turn silently again
+(stop_hook_active then lets it end). Deliberate silence has no such shape and
+is left alone.
 
 Active only when the bridge sets SYNAPSE_REPLY_GUARD_NUDGE (empty = off).
 Never blocks on error. Register as a Stop hook command:
@@ -17,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -37,6 +44,7 @@ _SKIP_ENV = "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES"
 class _Turn(NamedTuple):
     prompt: str  # text of the user prompt that opened the turn
     texts: list[str]  # main-thread assistant text blocks after it, in order
+    stranded: bool  # an API message in the turn has the lost-reply shape
 
 
 def _lines_reverse(path: Path, chunk: int = 1 << 20) -> Iterator[bytes]:
@@ -95,19 +103,38 @@ def _prompt_text(entry: dict[str, Any]) -> str:
     return content if isinstance(content, str) else "".join(_text_blocks(content))
 
 
+def _api_message_key(entry: dict[str, Any]) -> Any:
+    """One API message is written as several JSONL lines sharing message.id.
+    Lines without an id never group, so they can never form the shape."""
+    msg = entry.get("message")
+    mid = msg.get("id") if isinstance(msg, dict) else None
+    return mid if isinstance(mid, str) and mid else object()
+
+
+def _is_stranded(shape: Counter) -> bool:
+    return shape["thinking"] >= 2 and shape["text"] == 0 and shape["tool_use"] >= 1
+
+
 def _scan_turn(path: Path) -> _Turn | None:
     """The current turn is every entry after the last real user prompt.
     None when no prompt is found or the transcript cannot be read."""
     chunks: list[list[str]] = []  # newest first
+    shapes: dict[Any, Counter] = {}
     try:
         for entry in _entries_reverse(path):
             if entry.get("isMeta") or entry.get("isSidechain"):
                 continue
             if _is_user_prompt(entry):
                 texts = [t for chunk in reversed(chunks) for t in chunk]
-                return _Turn(_prompt_text(entry), texts)
+                stranded = any(_is_stranded(s) for s in shapes.values())
+                return _Turn(_prompt_text(entry), texts, stranded)
             if entry.get("type") == "assistant":
-                chunks.append(_text_blocks(_content(entry)))
+                content = _content(entry)
+                chunks.append(_text_blocks(content))
+                shape = shapes.setdefault(_api_message_key(entry), Counter())
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict):
+                        shape[block.get("type")] += 1
     except OSError:
         return None
     return None
@@ -144,7 +171,7 @@ def decide(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, str]
     if skip is None or not isinstance(path, str) or not path:
         return None
     turn = _scan_turn(Path(path).expanduser())
-    if turn is None or any(turn.prompt.startswith(p) for p in skip):
+    if turn is None or not turn.stranded or any(turn.prompt.startswith(p) for p in skip):
         return None
     if _has_visible_text([*turn.texts, last]):
         return None
