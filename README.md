@@ -47,6 +47,11 @@ Requires [marrow](https://github.com/Jaynechu/marrow) installed separately.
   sender's name); the tag is stripped before sending. Outbound `<react>`
   works in the private chat and in groups, and is unaffected by
   `reaction_events = false`.
+- `[provider] reply_guard_nudge` — lost-reply guard (default on; empty string = off).
+  When a turn ends with nothing visible after a reply was written into thinking
+  right before a tool call, a Stop hook makes the model write it out once. Register
+  `<venv>/bin/python -m synapse_core.hooks.visible_reply_guard` as a `Stop` hook in
+  `~/.claude/settings.json`; it is a no-op outside bridge sessions.
 - Message effects and spoilers (private chat only, no config key): the model
   puts `<effect>EMOJI</effect>` anywhere in a reply to add a full-screen
   effect to the reply's first bubble (one per reply; available: 🔥 👍 👎 ❤️
