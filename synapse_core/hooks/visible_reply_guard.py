@@ -31,10 +31,10 @@ from typing import Any, NamedTuple
 from synapse_core.text_filters import strip_html_comments
 
 DEFAULT_REPLY_GUARD_NUDGE = (
-    "[bridge] Nothing visible reached the user this turn - HTML comments are "
-    "stripped before delivery. If you meant to say something to the user, write "
-    "it now as plain text. If staying silent was intended, end the turn with only "
-    "an HTML comment and no explanation."
+    "[bridge] The user has received nothing from you this turn. Text written "
+    "before a tool call did not reach them either, and HTML comments are stripped "
+    "before delivery. Write your reply to the user now as plain text. Only if you "
+    "chose to say nothing this turn, end with just an HTML comment."
 )
 
 _NUDGE_ENV = "SYNAPSE_REPLY_GUARD_NUDGE"

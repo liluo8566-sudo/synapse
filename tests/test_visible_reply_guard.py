@@ -347,8 +347,12 @@ def test_reverse_reader_matches_forward_order(tmp_path, chunk):
 
 def test_default_nudge_avoids_reasoning_terms():
     text = DEFAULT_REPLY_GUARD_NUDGE.lower()
-    for term in ("think", "reason", "repeat", "copy", "thinking"):
+    for term in ("think", "reason", "repeat", "copy", "thinking", "resend"):
         assert term not in text
+
+
+def test_default_nudge_says_pre_tool_text_was_not_delivered():
+    assert "before a tool call did not reach them" in DEFAULT_REPLY_GUARD_NUDGE.lower()
 
 
 def _run_hook(stdin: str, env: dict[str, str]) -> subprocess.CompletedProcess:
