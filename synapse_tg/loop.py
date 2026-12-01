@@ -1376,6 +1376,9 @@ class TgLoop:
             return
         msg = update.message
         is_group = msg.chat.type in ("group", "supergroup")
+        if is_group and text in self._cfg.group_skip_texts:
+            logger.info("inbound group skip: %r", text[:60])
+            return
         if (
             is_group
             and getattr(msg.from_user, "is_bot", False)

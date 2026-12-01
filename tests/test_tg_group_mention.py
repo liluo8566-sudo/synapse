@@ -755,7 +755,7 @@ def test_config_open_and_rider_ids_default_empty():
     assert cfg.group_rider_bot_ids == []
 
 
-def _riders_loop(tmp_path, skip=()):
+def _riders_loop(tmp_path, skip=(), skip_texts=()):
     cfg = TgConfig(
         data_dir=tmp_path / "tg-data",
         allowed_user_ids=[1],
@@ -764,6 +764,7 @@ def _riders_loop(tmp_path, skip=()):
         group_open_ids=[-100123],
         group_rider_bot_ids=[555],
         group_rider_skip_prefixes=list(skip),
+        group_skip_texts=list(skip_texts),
     )
     return TgLoop(cfg)
 
@@ -863,3 +864,85 @@ def test_rider_skip_prefix_non_match_is_buffered(tmp_path):
     assert loop._group_buffers[-100123].flush() == (
         "[group:TestGroup from:Child(555)] peer says status panel"
     )
+
+
+# ---------------------------------------------------------------------------
+# 12. Group skip texts: exact match, dropped for any sender in a group
+# ---------------------------------------------------------------------------
+
+_BUTTON = "👀 看看她"
+
+
+def test_config_parses_group_skip_texts(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('[tg]\ngroup_skip_texts = ["👀 看看她", "", 7, "ping"]\n')
+    cfg = load_config(p)
+    assert cfg.group_skip_texts == ["👀 看看她", "ping"]
+
+
+def test_config_group_skip_texts_default_empty():
+    assert TgConfig().group_skip_texts == []
+
+
+def test_owner_skip_text_in_open_group_is_dropped(tmp_path, monkeypatch, caplog):
+    loop = _riders_loop(tmp_path, skip_texts=[_BUTTON])
+    bot = _FakeBot()
+    loop._bot = bot
+    dispatched = []
+    orig_dispatch = loop._registry.dispatch
+
+    def _spy(text):
+        dispatched.append(text)
+        return orig_dispatch(text)
+
+    loop._registry.dispatch = _spy
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    msg = _msg(text=_BUTTON, chat_type="group", chat_id=-100123, from_uid=1)
+
+    with caplog.at_level("INFO", logger="synapse_tg.loop"):
+        asyncio.run(loop.on_message(types.SimpleNamespace(message=msg), _FakeContext(bot)))
+
+    assert dispatched == []
+    assert tracked == []
+    assert not loop._group_buffers
+    assert not loop._msg_id_cache
+    assert not loop._group_msgs
+    assert "inbound group skip" in caplog.text
+
+
+def test_rider_bot_skip_text_is_not_buffered(tmp_path, monkeypatch):
+    loop = _riders_loop(tmp_path, skip_texts=[_BUTTON])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    rider = _msg(text=_BUTTON, chat_type="group", chat_id=-100123, from_uid=555)
+    rider.from_user.is_bot = True
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=rider), _FakeContext(bot)))
+    assert not loop._group_buffers
+    assert tracked == []
+
+
+def test_bare_emoji_and_longer_text_in_group_still_pass(tmp_path):
+    loop = _riders_loop(tmp_path, skip_texts=[_BUTTON])
+    bot = _FakeBot()
+    loop._bot = bot
+    ctx = _FakeContext(bot)
+    for text in ("👀", "👀 看看她 hi"):
+        msg = _msg(text=text, chat_type="group", chat_id=-100123, from_uid=1)
+        asyncio.run(loop.on_message(types.SimpleNamespace(message=msg), ctx))
+    assert loop._group_buffers[-100123].flush() == (
+        "[group:TestGroup from:Alice(1)] 👀\n"
+        "[group:TestGroup from:Alice(1)] 👀 看看她 hi"
+    )
+
+
+def test_skip_text_in_private_chat_passes(tmp_path):
+    loop = _riders_loop(tmp_path, skip_texts=[_BUTTON])
+    bot = _FakeBot()
+    loop._bot = bot
+    msg = _msg(text=_BUTTON, chat_type="private", chat_id=42, from_uid=1)
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=msg), _FakeContext(bot)))
+    assert loop._private_buffer.flush() == _BUTTON
+    assert not loop._group_buffers

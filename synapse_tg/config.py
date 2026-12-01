@@ -112,6 +112,9 @@ class TgConfig:
     group_rider_bot_ids: list = field(default_factory=list)
     # Rider text starting with any of these (after lstrip) is dropped, not buffered.
     group_rider_skip_prefixes: list = field(default_factory=list)
+    # Group messages whose whole stripped text equals one of these are dropped
+    # for any sender (e.g. another bot's button presses). Exact match, not prefix.
+    group_skip_texts: list = field(default_factory=list)
 
     # Inbound message prefix templates. Supports str.format placeholders.
     # group_meta_template: {title}, {name}, {uid} available.
@@ -344,6 +347,11 @@ def load_config(path: Path | None = None) -> TgConfig:
         if isinstance(grs, list):
             cfg.group_rider_skip_prefixes = [
                 x for x in grs if isinstance(x, str) and x
+            ]
+        gst = tg.get("group_skip_texts")
+        if isinstance(gst, list):
+            cfg.group_skip_texts = [
+                x for x in gst if isinstance(x, str) and x
             ]
         gmt = tg.get("group_meta_template")
         if isinstance(gmt, str):
