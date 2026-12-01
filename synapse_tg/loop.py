@@ -1381,6 +1381,9 @@ class TgLoop:
             and getattr(msg.from_user, "is_bot", False)
             and msg.from_user.id in self._cfg.group_rider_bot_ids
         ):
+            if text.startswith(tuple(self._cfg.group_rider_skip_prefixes)):
+                logger.info("inbound rider skipped: %r", text[:60])
+                return
             quote_prefix = ""
             reply = msg.reply_to_message
             if reply and reply.text:

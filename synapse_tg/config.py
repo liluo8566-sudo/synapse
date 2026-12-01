@@ -110,6 +110,8 @@ class TgConfig:
     # Bot user ids whose group text is buffered as riders: context for the next
     # flush, never a trigger on its own.
     group_rider_bot_ids: list = field(default_factory=list)
+    # Rider text starting with any of these (after lstrip) is dropped, not buffered.
+    group_rider_skip_prefixes: list = field(default_factory=list)
 
     # Inbound message prefix templates. Supports str.format placeholders.
     # group_meta_template: {title}, {name}, {uid} available.
@@ -337,6 +339,11 @@ def load_config(path: Path | None = None) -> TgConfig:
         if isinstance(grb, list):
             cfg.group_rider_bot_ids = [
                 x for x in grb if isinstance(x, int) and not isinstance(x, bool)
+            ]
+        grs = tg.get("group_rider_skip_prefixes")
+        if isinstance(grs, list):
+            cfg.group_rider_skip_prefixes = [
+                x for x in grs if isinstance(x, str) and x
             ]
         gmt = tg.get("group_meta_template")
         if isinstance(gmt, str):

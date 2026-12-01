@@ -49,6 +49,7 @@ Requires [marrow](https://github.com/Jaynechu/marrow) installed separately.
   `reaction_events = false`.
 - `[tg] group_open_ids` — group chat ids (also listed in `group_ids`) where the mention gate is skipped, so every human member's message reaches the LLM. No auto-merge with `group_ids`.
 - `[tg] group_rider_bot_ids` — bot user ids whose group text is buffered as context only: it rides along with the next flush and never starts a reply; all other bots are dropped.
+- `[tg] group_rider_skip_prefixes` — non-empty strings; a rider message whose text starts with one of them is dropped entirely (never buffered, never reaches the LLM). Default empty.
 - `[provider] reply_guard_nudge` — lost-reply guard (default on; empty string = off).
   When a turn ends with nothing visible after a reply was written into thinking
   right before a tool call, a Stop hook makes the model write it out once. Register

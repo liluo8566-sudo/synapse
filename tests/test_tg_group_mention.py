@@ -755,7 +755,7 @@ def test_config_open_and_rider_ids_default_empty():
     assert cfg.group_rider_bot_ids == []
 
 
-def _riders_loop(tmp_path):
+def _riders_loop(tmp_path, skip=()):
     cfg = TgConfig(
         data_dir=tmp_path / "tg-data",
         allowed_user_ids=[1],
@@ -763,6 +763,7 @@ def _riders_loop(tmp_path):
         group_mention_keywords=["hey bot"],
         group_open_ids=[-100123],
         group_rider_bot_ids=[555],
+        group_rider_skip_prefixes=list(skip),
     )
     return TgLoop(cfg)
 
@@ -830,3 +831,35 @@ def test_rider_bot_text_lands_as_rider_and_flushes_with_owner(tmp_path, monkeypa
         "[group:TestGroup from:Child(555)] peer hello\n"
         "[group:TestGroup from:Alice(1)] owner says hi",
     )]
+
+
+def test_config_parses_rider_skip_prefixes(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('[tg]\ngroup_rider_skip_prefixes = ["status panel", "", 7, "uptime"]\n')
+    cfg = load_config(p)
+    assert cfg.group_rider_skip_prefixes == ["status panel", "uptime"]
+
+
+def test_config_rider_skip_prefixes_default_empty():
+    assert TgConfig().group_rider_skip_prefixes == []
+
+
+def test_rider_skip_prefix_match_is_not_buffered(tmp_path):
+    loop = _riders_loop(tmp_path, skip=["status panel"])
+    loop._bot = _FakeBot()
+    panel = _msg(text="  status panel\nuptime 3d", chat_type="group", chat_id=-100123, from_uid=555)
+    panel.from_user.is_bot = True
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=panel), _FakeContext(loop._bot)))
+    assert not loop._group_buffers.get(-100123)
+
+
+def test_rider_skip_prefix_non_match_is_buffered(tmp_path):
+    loop = _riders_loop(tmp_path, skip=["status panel"])
+    loop._bot = _FakeBot()
+    rider = _msg(text="peer says status panel", chat_type="group", chat_id=-100123, from_uid=555)
+    rider.from_user.is_bot = True
+    rider.from_user.first_name = "Child"
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=rider), _FakeContext(loop._bot)))
+    assert loop._group_buffers[-100123].flush() == (
+        "[group:TestGroup from:Child(555)] peer says status panel"
+    )
