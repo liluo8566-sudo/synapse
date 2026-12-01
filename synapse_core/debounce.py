@@ -29,6 +29,7 @@ class InboundBuffer:
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._bubbles: list[str] = []
+        self._live_count: int = 0
         self._first_ts: float = 0.0
         self._last_ts: float = 0.0
         self._quiet_target: float = self.DEFAULT_QUIET_SEC
@@ -45,13 +46,23 @@ class InboundBuffer:
         if not stripped:
             return
         now = self._clock()
-        if not self._bubbles:
+        if not self._live_count:
             self._first_ts = now
             self._quiet_target = self.DEFAULT_QUIET_SEC
         self._bubbles.append(stripped)
+        self._live_count += 1
         self._last_ts = now
         if stripped in self.HOLD_WORDS or _TRAILING_HOLD.search(stripped):
             self._quiet_target = self.HOLD_QUIET_SEC
+
+    def add_rider(self, text: str) -> None:
+        """Append a peer bubble as context only: it rides along with the next
+        live flush and never starts or extends the quiet window."""
+        if text is None:
+            return
+        stripped = text.strip()
+        if stripped:
+            self._bubbles.append(stripped)
 
     def prepend(self, text: str) -> None:
         """Re-insert a previously flushed body at the FRONT of the buffer.
@@ -59,15 +70,16 @@ class InboundBuffer:
         Used by the pre-send merge path: a reply was dropped because new
         bubbles arrived mid-turn, so the old body must precede them in the
         merged prompt. Does NOT touch timestamps — the quiet window keeps
-        counting from the newest live bubble.
+        counting from the newest live bubble. Counts as a live bubble.
         """
         if not text or not text.strip():
             return
         self._bubbles.insert(0, text)
+        self._live_count += 1
 
     def ready(self) -> bool:
-        """True if buffer non-empty AND quiet window elapsed since last bubble."""
-        if not self._bubbles:
+        """True if a live bubble is buffered AND the quiet window elapsed since it."""
+        if not self._live_count:
             return False
         return (self._clock() - self._last_ts) >= self._quiet_target
 
@@ -75,6 +87,7 @@ class InboundBuffer:
         """Return joined bubbles ('\\n' separator) and clear buffer state."""
         joined = "\n".join(self._bubbles)
         self._bubbles = []
+        self._live_count = 0
         self._first_ts = 0.0
         self._last_ts = 0.0
         self._quiet_target = self.DEFAULT_QUIET_SEC

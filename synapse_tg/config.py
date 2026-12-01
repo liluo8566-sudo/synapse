@@ -105,6 +105,11 @@ class TgConfig:
     # Forwarded-message allowlist. If a message is a forward AND its sender's
     # user id is in this list, it passes the gate regardless of keywords.
     group_forward_allow_ids: list = field(default_factory=list)
+    # Group ids (also listed in group_ids) where the mention gate is skipped.
+    group_open_ids: list = field(default_factory=list)
+    # Bot user ids whose group text is buffered as riders: context for the next
+    # flush, never a trigger on its own.
+    group_rider_bot_ids: list = field(default_factory=list)
 
     # Inbound message prefix templates. Supports str.format placeholders.
     # group_meta_template: {title}, {name}, {uid} available.
@@ -322,6 +327,16 @@ def load_config(path: Path | None = None) -> TgConfig:
         if isinstance(gfa, list):
             cfg.group_forward_allow_ids = [
                 x for x in gfa if isinstance(x, int) and not isinstance(x, bool)
+            ]
+        goi = tg.get("group_open_ids")
+        if isinstance(goi, list):
+            cfg.group_open_ids = [
+                x for x in goi if isinstance(x, int) and not isinstance(x, bool)
+            ]
+        grb = tg.get("group_rider_bot_ids")
+        if isinstance(grb, list):
+            cfg.group_rider_bot_ids = [
+                x for x in grb if isinstance(x, int) and not isinstance(x, bool)
             ]
         gmt = tg.get("group_meta_template")
         if isinstance(gmt, str):

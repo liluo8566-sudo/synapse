@@ -735,3 +735,98 @@ def test_whitelist_filter_group_ids_only_admits_private(tmp_path):
     assert not hasattr(f, "chat_ids"), (
         "Bare Chat filter would block all private chats"
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. Open groups and rider bots
+# ---------------------------------------------------------------------------
+
+def test_config_parses_group_open_and_rider_ids(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text("[tg]\ngroup_open_ids = [-100123]\ngroup_rider_bot_ids = [555, \"x\", 666]\n")
+    cfg = load_config(p)
+    assert cfg.group_open_ids == [-100123]
+    assert cfg.group_rider_bot_ids == [555, 666]
+
+
+def test_config_open_and_rider_ids_default_empty():
+    cfg = TgConfig()
+    assert cfg.group_open_ids == []
+    assert cfg.group_rider_bot_ids == []
+
+
+def _riders_loop(tmp_path):
+    cfg = TgConfig(
+        data_dir=tmp_path / "tg-data",
+        allowed_user_ids=[1],
+        group_ids=[-100123],
+        group_mention_keywords=["hey bot"],
+        group_open_ids=[-100123],
+        group_rider_bot_ids=[555],
+    )
+    return TgLoop(cfg)
+
+
+def test_owner_in_open_group_passes_without_keyword(tmp_path):
+    loop = _riders_loop(tmp_path)
+    loop._bot = _FakeBot()
+    msg = _msg(text="just chatting", chat_type="group", chat_id=-100123, from_uid=1)
+    assert loop._check_group_gate(msg) is True
+
+
+def test_non_rider_bot_in_group_dropped(tmp_path):
+    loop = _riders_loop(tmp_path)
+    loop._bot = _FakeBot()
+    msg = _msg(text="hey bot, what?", chat_type="group", chat_id=-100123, from_uid=777)
+    msg.from_user.is_bot = True
+    assert loop._check_group_gate(msg) is False
+
+
+def test_rider_bot_non_text_dropped_by_gate(tmp_path):
+    loop = _riders_loop(tmp_path)
+    loop._bot = _FakeBot()
+    msg = _msg(chat_type="group", chat_id=-100123, from_uid=555)
+    msg.from_user.is_bot = True
+    assert loop._check_group_gate(msg) is False
+
+
+def test_rider_bot_text_lands_as_rider_and_flushes_with_owner(tmp_path, monkeypatch):
+    from synapse_core.debounce import InboundBuffer
+
+    tick = [1000.0]
+    loop = _riders_loop(tmp_path)
+    bot = _FakeBot()
+    loop._bot = bot
+    gbuf = InboundBuffer(clock=lambda: tick[0])
+    loop._group_buffers[-100123] = gbuf
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+
+    rider = _msg(text="peer hello", chat_type="group", chat_id=-100123, from_uid=555)
+    rider.from_user.is_bot = True
+    rider.from_user.first_name = "Child"
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=rider), ctx))
+
+    tick[0] += 10.0
+    assert not gbuf.ready()
+    assert tracked == []
+    assert not loop._msg_id_cache
+    assert not loop._group_msgs
+
+    owner = _msg(text="owner says hi", chat_type="group", chat_id=-100123, from_uid=1)
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=owner), ctx))
+    tick[0] += 5.1
+    flushed = []
+
+    async def fake_flush(_bot, chat_id, buf):
+        flushed.append((chat_id, buf.flush()))
+
+    monkeypatch.setattr(loop, "_flush_one", fake_flush)
+    asyncio.run(loop.check_flush(ctx))
+
+    assert flushed == [(
+        -100123,
+        "[group:TestGroup from:Child(555)] peer hello\n"
+        "[group:TestGroup from:Alice(1)] owner says hi",
+    )]

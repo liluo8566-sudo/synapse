@@ -1284,13 +1284,19 @@ class TgLoop:
     def _check_group_gate(self, msg) -> bool:
         """Return True if the message may proceed past the mention gate.
 
-        For private messages always True.  When group_ids is empty (feature
-        off), also returns True immediately to restore pre-PR behaviour (bug 6).
+        For private messages always True.  Any bot sender is dropped (rider bots
+        are diverted in on_message before this runs).  Open groups pass every
+        message.  When group_ids is empty (feature off), also returns True
+        immediately to restore pre-PR behaviour (bug 6).
         For group/supergroup messages in an enabled group, applies
         _passes_mention_gate.  Does NOT set routing state here — routing is
         resolved at flush time from the per-group buffer (bugs 1, 4)."""
         chat = msg.chat
         if chat.type not in ("group", "supergroup"):
+            return True
+        if getattr(msg.from_user, "is_bot", False):
+            return False
+        if chat.id in self._cfg.group_open_ids:
             return True
         # Group feature off: treat like a normal private message (bug 6).
         if not self._cfg.group_ids:
@@ -1370,6 +1376,20 @@ class TgLoop:
             return
         msg = update.message
         is_group = msg.chat.type in ("group", "supergroup")
+        if (
+            is_group
+            and getattr(msg.from_user, "is_bot", False)
+            and msg.from_user.id in self._cfg.group_rider_bot_ids
+        ):
+            quote_prefix = ""
+            reply = msg.reply_to_message
+            if reply and reply.text:
+                quote_prefix = f'[quoting: "{reply.text[:80]}"]\n'
+            meta = _chat_meta(msg, self._cfg.group_meta_template, self._cfg.private_meta_template)
+            full = f"{meta}{quote_prefix}{text}" if meta else f"{quote_prefix}{text}"
+            self._group_buffers.setdefault(msg.chat_id, InboundBuffer()).add_rider(full)
+            logger.info("inbound rider: %r", text[:60])
+            return
         if is_group and not self._check_group_gate(msg):
             return
         # Command dispatch: only the owner may run slash-commands (bug 3).

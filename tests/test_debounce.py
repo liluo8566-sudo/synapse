@@ -109,3 +109,74 @@ def test_window_resets_after_flush() -> None:
     clock.advance(5.1)
     # After flush, hold-window must reset to default 5s.
     assert buf.ready()
+
+
+def test_rider_only_buffer_never_ready() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add_rider("peer says hi")
+    assert len(buf) == 1
+    assert bool(buf)
+    clock.advance(60.0)
+    assert not buf.ready()
+
+
+def test_rider_then_live_ready_after_window_and_keeps_order() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add_rider("peer")
+    buf.add("owner")
+    clock.advance(5.1)
+    assert buf.ready()
+    assert buf.flush() == "peer\nowner"
+
+
+def test_rider_ending_in_fullwidth_tilde_does_not_extend_window() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add("hi")
+    buf.add_rider("wait～")
+    clock.advance(5.1)
+    assert buf.ready()
+
+
+def test_rider_after_live_bubble_does_not_reset_window() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add("one")
+    clock.advance(3.0)
+    buf.add_rider("peer")
+    clock.advance(2.1)
+    assert buf.ready()
+
+
+def test_first_live_bubble_after_rider_resets_window() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add_rider("peer")
+    clock.advance(7.0)
+    buf.add("owner")
+    assert buf._first_ts == clock.now
+    clock.advance(4.9)
+    assert not buf.ready()
+    clock.advance(0.1)
+    assert buf.ready()
+
+
+def test_prepend_counts_as_live() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add_rider("peer")
+    assert not buf.ready()
+    buf.prepend("retry body")
+    assert buf.ready()
+
+
+def test_flush_clears_live_count_so_rider_alone_not_ready() -> None:
+    clock = FakeClock()
+    buf = InboundBuffer(clock=clock)
+    buf.add("first")
+    buf.flush()
+    buf.add_rider("peer")
+    clock.advance(10.0)
+    assert not buf.ready()
