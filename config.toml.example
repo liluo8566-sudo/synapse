@@ -38,6 +38,9 @@ token = ""
 # between; later bot messages are buffered as context only. Default 10.
 # group_bot_wake_cap = 10
 
+# Chat ids where the thinking bubble is never sent (the reply still goes out).
+thinking_skip_chat_ids = []
+
 # Inbound message prefix templates. Injected before each message so the model
 # can tell messages apart by source.
 # group_meta_template supports {title}, {name}, {uid} placeholders.

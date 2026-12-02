@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from synapse_tg.config import TgConfig
+from synapse_tg.config import TgConfig, load_config
 from synapse_tg.loop import TgLoop
 
 
@@ -178,3 +178,66 @@ def test_rate_limit_event_when_idle_saves_snapshot(tmp_path, monkeypatch):
     loop = _loop(tmp_path)
     assert loop._consume_non_turn_line(_RATE_LIMIT_EVENT) is True
     assert saved == [_RATE_LIMIT_EVENT]
+
+
+# ── _deliver_reply: thinking_skip_chat_ids ───────────────────────
+
+
+class _RecordingBot:
+    """Records every send_message call."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def send_message(self, **kwargs):
+        self.calls.append(kwargs)
+        return type("M", (), {"message_id": 1})()
+
+    async def send_chat_action(self, **_):
+        return None
+
+
+def _deliver(loop, bot, chat_id: int, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "synapse_tg.loop.split_for_tg_typed",
+        lambda text: [{"kind": "text", "text": text}],
+    )
+    monkeypatch.setattr("synapse_tg.loop.gfm_to_tg_html", lambda t: t)
+    asyncio.run(loop._deliver_reply(bot, chat_id, "hello", "some thinking"))
+
+
+def test_thinking_skipped_for_listed_chat(tmp_path, monkeypatch):
+    loop = _loop(tmp_path)
+    loop._cfg.thinking_skip_chat_ids = [-100123456]
+    loop._state.thinking_on = True
+    bot = _RecordingBot()
+    _deliver(loop, bot, -100123456, monkeypatch)
+    texts = [c.get("text", "") for c in bot.calls]
+    assert not any("\U0001f4ad" in t for t in texts)
+    assert any("hello" in t for t in texts)
+
+
+def test_thinking_sent_for_unlisted_group(tmp_path, monkeypatch):
+    loop = _loop(tmp_path)
+    loop._cfg.thinking_skip_chat_ids = [-100999999]
+    loop._state.thinking_on = True
+    bot = _RecordingBot()
+    _deliver(loop, bot, -100123456, monkeypatch)
+    texts = [c.get("text", "") for c in bot.calls]
+    assert any("\U0001f4ad" in t for t in texts)
+
+
+def test_thinking_sent_for_private_chat_with_skip_list(tmp_path, monkeypatch):
+    loop = _loop(tmp_path)
+    loop._cfg.thinking_skip_chat_ids = [-100123456]
+    loop._state.thinking_on = True
+    bot = _RecordingBot()
+    _deliver(loop, bot, 123, monkeypatch)
+    texts = [c.get("text", "") for c in bot.calls]
+    assert any("\U0001f4ad" in t for t in texts)
+
+
+def test_load_config_parses_thinking_skip_chat_ids(tmp_path):
+    p = tmp_path / "tg.toml"
+    p.write_text('[tg]\nthinking_skip_chat_ids = [-1001234567890, "x", true, 42]\n')
+    assert load_config(p).thinking_skip_chat_ids == [-1001234567890, 42]

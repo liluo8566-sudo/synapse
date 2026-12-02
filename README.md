@@ -53,6 +53,7 @@ Requires [marrow](https://github.com/Jaynechu/marrow) installed separately.
 - `[tg] group_bot_wake_ids` — group chat ids (also listed in `group_ids`, or the Telegram filter drops them) where a non-rider bot's message starts a reply (other bots stay dropped). A human message in the chat resets the bot-only streak. Default empty.
 - `[tg] group_bot_wake_cap` — max consecutive bot messages admitted per `group_bot_wake_ids` chat with no human message in between; later bot messages are buffered as riders and never wake. Default 10.
 - `[tg] group_skip_texts` — non-empty strings; a group message whose whole stripped text equals one of them is dropped for any sender (owner, members, bots) before any other handling. Exact match, not prefix (e.g. another bot's button press `📊 status`). Default empty.
+- `[tg] thinking_skip_chat_ids` — chat ids where the 💭 thinking bubble is never sent; the reply still goes out. Default empty.
 - `[provider] reply_guard_nudge` — lost-reply guard (default on; empty string = off).
   When a turn ends with nothing visible after a reply was written into thinking
   right before a tool call, a Stop hook makes the model write it out once. Register

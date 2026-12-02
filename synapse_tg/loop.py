@@ -2443,7 +2443,9 @@ class TgLoop:
             # show it — unless an older backlog is stuck, in which case a fresh
             # thinking bubble would visibly land ahead of it.
             if thinking and self._state.thinking_on:
-                if backlog:
+                if chat_id in self._cfg.thinking_skip_chat_ids:
+                    logger.info("thinking skipped: chat %s in thinking_skip_chat_ids", chat_id)
+                elif backlog:
                     logger.info("thinking skipped: outbox backlog")
                 else:
                     think_bubbles = pack_for_tg(thinking)

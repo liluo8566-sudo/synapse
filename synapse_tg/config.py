@@ -115,6 +115,8 @@ class TgConfig:
     # Group messages whose whole stripped text equals one of these are dropped
     # for any sender (e.g. another bot's button presses). Exact match, not prefix.
     group_skip_texts: list = field(default_factory=list)
+    # Chat ids where the thinking bubble is never sent (the reply still is).
+    thinking_skip_chat_ids: list = field(default_factory=list)
     # Group ids where bot senders may wake the assistant. A bot-only streak per
     # chat is capped at group_bot_wake_cap; a human message in the chat resets it.
     group_bot_wake_ids: list = field(default_factory=list)
@@ -365,6 +367,11 @@ def load_config(path: Path | None = None) -> TgConfig:
         gbc = tg.get("group_bot_wake_cap")
         if isinstance(gbc, int) and not isinstance(gbc, bool) and gbc >= 0:
             cfg.group_bot_wake_cap = gbc
+        tsc = tg.get("thinking_skip_chat_ids")
+        if isinstance(tsc, list):
+            cfg.thinking_skip_chat_ids = [
+                x for x in tsc if isinstance(x, int) and not isinstance(x, bool)
+            ]
         gmt = tg.get("group_meta_template")
         if isinstance(gmt, str):
             cfg.group_meta_template = gmt
