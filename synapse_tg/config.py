@@ -115,6 +115,10 @@ class TgConfig:
     # Group messages whose whole stripped text equals one of these are dropped
     # for any sender (e.g. another bot's button presses). Exact match, not prefix.
     group_skip_texts: list = field(default_factory=list)
+    # Group ids where bot senders may wake the assistant. A bot-only streak per
+    # chat is capped at group_bot_wake_cap; a human message in the chat resets it.
+    group_bot_wake_ids: list = field(default_factory=list)
+    group_bot_wake_cap: int = 10
 
     # Inbound message prefix templates. Supports str.format placeholders.
     # group_meta_template: {title}, {name}, {uid} available.
@@ -353,6 +357,14 @@ def load_config(path: Path | None = None) -> TgConfig:
             cfg.group_skip_texts = [
                 x for x in gst if isinstance(x, str) and x
             ]
+        gbw = tg.get("group_bot_wake_ids")
+        if isinstance(gbw, list):
+            cfg.group_bot_wake_ids = [
+                x for x in gbw if isinstance(x, int) and not isinstance(x, bool)
+            ]
+        gbc = tg.get("group_bot_wake_cap")
+        if isinstance(gbc, int) and not isinstance(gbc, bool) and gbc >= 0:
+            cfg.group_bot_wake_cap = gbc
         gmt = tg.get("group_meta_template")
         if isinstance(gmt, str):
             cfg.group_meta_template = gmt

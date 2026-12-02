@@ -30,6 +30,14 @@ token = ""
 # forwarder's user id is in this list, it passes the gate.
 # group_forward_allow_ids = [123456789]
 
+# Group ids where other bots' messages may wake the bot (e.g. an AI bot the
+# owner interviews). Must also be in group_ids. Bots are dropped everywhere
+# else. A human message in the chat resets the bot-only streak. Empty = off.
+# group_bot_wake_ids = [-1001234567890]
+# Max consecutive bot messages admitted per chat with no human message in
+# between; later bot messages are buffered as context only. Default 10.
+# group_bot_wake_cap = 10
+
 # Inbound message prefix templates. Injected before each message so the model
 # can tell messages apart by source.
 # group_meta_template supports {title}, {name}, {uid} placeholders.

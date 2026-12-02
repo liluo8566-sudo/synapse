@@ -410,6 +410,8 @@ class TgLoop:
         # group content never merge in one debounce window (bug 2) and routing
         # travels with the message through buffer, flush, and retry (bugs 1, 4).
         self._group_buffers: dict[int, InboundBuffer] = {}
+        # Bot messages admitted per group_bot_wake_ids chat since the last human message there.
+        self._bot_wake_streak: dict[int, int] = {}
         # Afterglow tracking: monotonic timestamp of last outbound message per
         # group chat_id. Used by the mention gate's afterglow window.
         self._last_outbound: dict[int, float] = {}
@@ -529,6 +531,7 @@ class TgLoop:
         self._death_count = 0
         self._buffer = InboundBuffer()
         self._group_buffers.clear()
+        self._bot_wake_streak.clear()
         if self._sessions is not None:
             for cid in list(self._sessions.snapshot()):
                 self._sessions.forget(cid)
@@ -1284,10 +1287,12 @@ class TgLoop:
     def _check_group_gate(self, msg) -> bool:
         """Return True if the message may proceed past the mention gate.
 
-        For private messages always True.  Any bot sender is dropped (rider bots
-        are diverted in on_message before this runs).  Open groups pass every
-        message.  When group_ids is empty (feature off), also returns True
-        immediately to restore pre-PR behaviour (bug 6).
+        For private messages always True.  Bot senders are dropped, except a
+        non-rider bot in a group_bot_wake_ids chat while that chat's bot-only
+        streak is under group_bot_wake_cap; each admitted bot message bumps the
+        streak.  A human message in a wake chat resets its streak.  Open groups
+        pass every message.  When group_ids is empty (feature off), also returns
+        True immediately to restore pre-PR behaviour (bug 6).
         For group/supergroup messages in an enabled group, applies
         _passes_mention_gate.  Does NOT set routing state here — routing is
         resolved at flush time from the per-group buffer (bugs 1, 4)."""
@@ -1295,7 +1300,19 @@ class TgLoop:
         if chat.type not in ("group", "supergroup"):
             return True
         if getattr(msg.from_user, "is_bot", False):
-            return False
+            if msg.from_user.id in self._cfg.group_rider_bot_ids:
+                return False
+            if chat.id not in self._cfg.group_bot_wake_ids:
+                return False
+            streak = self._bot_wake_streak.get(chat.id, 0)
+            if streak >= self._cfg.group_bot_wake_cap:
+                return False
+            self._bot_wake_streak[chat.id] = streak + 1
+            if streak + 1 == self._cfg.group_bot_wake_cap:
+                logger.info("bot wake cap reached chat=%s", chat.id)
+            return True
+        if chat.id in self._cfg.group_bot_wake_ids:
+            self._bot_wake_streak[chat.id] = 0
         if chat.id in self._cfg.group_open_ids:
             return True
         # Group feature off: treat like a normal private message (bug 6).
@@ -1379,10 +1396,14 @@ class TgLoop:
         if is_group and text in self._cfg.group_skip_texts:
             logger.info("inbound group skip: %r", text[:60])
             return
+        wake_capped = (
+            msg.chat_id in self._cfg.group_bot_wake_ids
+            and self._bot_wake_streak.get(msg.chat_id, 0) >= self._cfg.group_bot_wake_cap
+        )
         if (
             is_group
             and getattr(msg.from_user, "is_bot", False)
-            and msg.from_user.id in self._cfg.group_rider_bot_ids
+            and (msg.from_user.id in self._cfg.group_rider_bot_ids or wake_capped)
         ):
             if text.startswith(tuple(self._cfg.group_rider_skip_prefixes)):
                 logger.info("inbound rider skipped: %r", text[:60])

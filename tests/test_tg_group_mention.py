@@ -946,3 +946,125 @@ def test_skip_text_in_private_chat_passes(tmp_path):
     asyncio.run(loop.on_message(types.SimpleNamespace(message=msg), _FakeContext(bot)))
     assert loop._private_buffer.flush() == _BUTTON
     assert not loop._group_buffers
+
+
+# ---------------------------------------------------------------------------
+# 13. Bot wake ids: bot senders may wake the assistant, capped per streak
+# ---------------------------------------------------------------------------
+
+def test_config_parses_bot_wake_keys(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('[tg]\ngroup_bot_wake_ids = [-100123, "x", 666]\ngroup_bot_wake_cap = 5\n')
+    cfg = load_config(p)
+    assert cfg.group_bot_wake_ids == [-100123, 666]
+    assert cfg.group_bot_wake_cap == 5
+
+
+def test_config_bot_wake_defaults_and_bad_cap_ignored(tmp_path):
+    assert TgConfig().group_bot_wake_ids == []
+    assert TgConfig().group_bot_wake_cap == 10
+    p = tmp_path / "config.toml"
+    p.write_text('[tg]\ngroup_bot_wake_cap = -1\n')
+    assert load_config(p).group_bot_wake_cap == 10
+
+
+def _wake_loop(tmp_path, cap=2, rider_ids=(), wake_ids=(-100123,)):
+    cfg = TgConfig(
+        data_dir=tmp_path / "tg-data",
+        allowed_user_ids=[1],
+        group_ids=[-100123],
+        group_mention_keywords=["hey bot"],
+        group_rider_bot_ids=list(rider_ids),
+        group_bot_wake_ids=list(wake_ids),
+        group_bot_wake_cap=cap,
+    )
+    return TgLoop(cfg)
+
+
+def _bot_update(text, uid=777, chat_id=-100123):
+    m = _msg(text=text, chat_type="group", chat_id=chat_id, from_uid=uid)
+    m.from_user.is_bot = True
+    m.from_user.first_name = "Interviewer"
+    return types.SimpleNamespace(message=m)
+
+
+def test_bot_in_wake_chat_passes_gate_and_wakes(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path)
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(_bot_update("bot answer"), _FakeContext(bot)))
+    assert len(tracked) == 1
+    assert loop._group_buffers[-100123].flush() == (
+        "[group:TestGroup from:Interviewer(777)] bot answer"
+    )
+
+
+def test_bot_in_non_wake_chat_still_dropped(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, wake_ids=(-100999,))
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(_bot_update("bot answer"), _FakeContext(bot)))
+    assert tracked == []
+    assert not loop._group_buffers
+    assert loop._check_group_gate(_bot_update("bot answer").message) is False
+
+
+def test_bot_streak_cap_turns_bot_into_rider(tmp_path, monkeypatch, caplog):
+    loop = _wake_loop(tmp_path, cap=2)
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+    with caplog.at_level("INFO", logger="synapse_tg.loop"):
+        for text in ("one", "two", "three"):
+            asyncio.run(loop.on_message(_bot_update(text), ctx))
+    assert len(tracked) == 2
+    assert loop._bot_wake_streak[-100123] == 2
+    assert caplog.text.count("bot wake cap reached") == 1
+    assert loop._group_buffers[-100123].flush() == (
+        "[group:TestGroup from:Interviewer(777)] one\n"
+        "[group:TestGroup from:Interviewer(777)] two\n"
+        "[group:TestGroup from:Interviewer(777)] three"
+    )
+
+
+def test_human_message_in_wake_chat_resets_streak(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, cap=1)
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+    asyncio.run(loop.on_message(_bot_update("first"), ctx))
+    asyncio.run(loop.on_message(_bot_update("second"), ctx))
+    assert len(tracked) == 1
+    # Human without a keyword fails the mention gate, but still resets the streak.
+    human = _msg(text="just chatting", chat_type="group", chat_id=-100123, from_uid=1)
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=human), ctx))
+    assert len(tracked) == 1
+    assert loop._bot_wake_streak[-100123] == 0
+    asyncio.run(loop.on_message(_bot_update("third"), ctx))
+    assert len(tracked) == 2
+
+
+def test_rider_bot_in_wake_chat_stays_rider(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, rider_ids=[555])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+    asyncio.run(loop.on_message(_bot_update("peer note", uid=555), ctx))
+    assert tracked == []
+    assert loop._bot_wake_streak.get(-100123, 0) == 0
+    assert loop._group_buffers[-100123].flush() == (
+        "[group:TestGroup from:Interviewer(555)] peer note"
+    )
+    media = _msg(chat_type="group", chat_id=-100123, from_uid=555)
+    media.from_user.is_bot = True
+    assert loop._check_group_gate(media) is False
