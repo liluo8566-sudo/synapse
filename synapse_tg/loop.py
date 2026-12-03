@@ -1284,15 +1284,16 @@ class TgLoop:
         if count_activity and not is_group and self._shell is not None:
             self._shell.on_user_message()
 
-    def _check_group_gate(self, msg) -> bool:
+    def _check_group_gate(self, msg, rider_wake: bool = False) -> bool:
         """Return True if the message may proceed past the mention gate.
 
         For private messages always True.  Bot senders are dropped, except a
-        non-rider bot in a group_bot_wake_ids chat while that chat's bot-only
-        streak is under group_bot_wake_cap; each admitted bot message bumps the
-        streak.  A human message in a wake chat resets its streak.  Open groups
-        pass every message.  When group_ids is empty (feature off), also returns
-        True immediately to restore pre-PR behaviour (bug 6).
+        non-rider bot in a group_bot_wake_ids chat, or a rider wake (rider_wake,
+        decided in on_message), while that chat's bot-only streak is under
+        group_bot_wake_cap; each admitted bot message bumps the streak.  A human
+        message resets the streak of wake chats and of chats with a streak entry.
+        Open groups pass every message.  When group_ids is empty (feature off),
+        also returns True immediately to restore pre-PR behaviour (bug 6).
         For group/supergroup messages in an enabled group, applies
         _passes_mention_gate.  Does NOT set routing state here — routing is
         resolved at flush time from the per-group buffer (bugs 1, 4)."""
@@ -1300,10 +1301,11 @@ class TgLoop:
         if chat.type not in ("group", "supergroup"):
             return True
         if getattr(msg.from_user, "is_bot", False):
-            if msg.from_user.id in self._cfg.group_rider_bot_ids:
-                return False
-            if chat.id not in self._cfg.group_bot_wake_ids:
-                return False
+            if not rider_wake:
+                if msg.from_user.id in self._cfg.group_rider_bot_ids:
+                    return False
+                if chat.id not in self._cfg.group_bot_wake_ids:
+                    return False
             streak = self._bot_wake_streak.get(chat.id, 0)
             if streak >= self._cfg.group_bot_wake_cap:
                 return False
@@ -1311,7 +1313,7 @@ class TgLoop:
             if streak + 1 == self._cfg.group_bot_wake_cap:
                 logger.info("bot wake cap reached chat=%s", chat.id)
             return True
-        if chat.id in self._cfg.group_bot_wake_ids:
+        if chat.id in self._cfg.group_bot_wake_ids or chat.id in self._bot_wake_streak:
             self._bot_wake_streak[chat.id] = 0
         if chat.id in self._cfg.group_open_ids:
             return True
@@ -1400,10 +1402,20 @@ class TgLoop:
             msg.chat_id in self._cfg.group_bot_wake_ids
             and self._bot_wake_streak.get(msg.chat_id, 0) >= self._cfg.group_bot_wake_cap
         )
+        rider_wake = (
+            is_group
+            and getattr(msg.from_user, "is_bot", False)
+            and msg.from_user.id in self._cfg.group_rider_bot_ids
+            and msg.chat_id in self._cfg.group_ids
+            and text.startswith(tuple(self._cfg.group_rider_wake_prefixes))
+            and not text.startswith(tuple(self._cfg.group_rider_skip_prefixes))
+            and self._bot_wake_streak.get(msg.chat_id, 0) < self._cfg.group_bot_wake_cap
+        )
         if (
             is_group
             and getattr(msg.from_user, "is_bot", False)
             and (msg.from_user.id in self._cfg.group_rider_bot_ids or wake_capped)
+            and not rider_wake
         ):
             if text.startswith(tuple(self._cfg.group_rider_skip_prefixes)):
                 logger.info("inbound rider skipped: %r", text[:60])
@@ -1417,7 +1429,9 @@ class TgLoop:
             self._group_buffers.setdefault(msg.chat_id, InboundBuffer()).add_rider(full)
             logger.info("inbound rider: %r", text[:60])
             return
-        if is_group and not self._check_group_gate(msg):
+        if rider_wake:
+            logger.info("inbound rider wake: %r", text[:60])
+        if is_group and not self._check_group_gate(msg, rider_wake):
             return
         # Command dispatch: only the owner may run slash-commands (bug 3).
         # Non-owner group messages are forwarded to the LLM without dispatch.

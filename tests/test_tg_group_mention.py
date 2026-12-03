@@ -968,13 +968,16 @@ def test_config_bot_wake_defaults_and_bad_cap_ignored(tmp_path):
     assert load_config(p).group_bot_wake_cap == 10
 
 
-def _wake_loop(tmp_path, cap=2, rider_ids=(), wake_ids=(-100123,)):
+def _wake_loop(tmp_path, cap=2, rider_ids=(), wake_ids=(-100123,),
+               wake_prefixes=(), skip_prefixes=()):
     cfg = TgConfig(
         data_dir=tmp_path / "tg-data",
         allowed_user_ids=[1],
         group_ids=[-100123],
         group_mention_keywords=["hey bot"],
         group_rider_bot_ids=list(rider_ids),
+        group_rider_wake_prefixes=list(wake_prefixes),
+        group_rider_skip_prefixes=list(skip_prefixes),
         group_bot_wake_ids=list(wake_ids),
         group_bot_wake_cap=cap,
     )
@@ -1068,3 +1071,160 @@ def test_rider_bot_in_wake_chat_stays_rider(tmp_path, monkeypatch):
     media = _msg(chat_type="group", chat_id=-100123, from_uid=555)
     media.from_user.is_bot = True
     assert loop._check_group_gate(media) is False
+
+
+# ---------------------------------------------------------------------------
+# 14. Rider wake prefixes: a rider bot's prefixed text wakes the assistant
+# ---------------------------------------------------------------------------
+
+_WAKE = "💭 豆豆的小事"
+
+
+def test_config_parses_rider_wake_prefixes(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text('[tg]\ngroup_rider_wake_prefixes = ["💭 豆豆的小事", "", 7]\n', encoding="utf-8")
+    assert load_config(p).group_rider_wake_prefixes == ["💭 豆豆的小事"]
+    assert TgConfig().group_rider_wake_prefixes == []
+
+
+def test_rider_wake_prefix_admitted_as_live_message(tmp_path, monkeypatch, caplog):
+    from synapse_core.debounce import InboundBuffer
+
+    tick = [1000.0]
+    loop = _wake_loop(tmp_path, wake_ids=(), rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    loop._group_buffers[-100123] = InboundBuffer(clock=lambda: tick[0])
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    with caplog.at_level("INFO", logger="synapse_tg.loop"):
+        asyncio.run(loop.on_message(_bot_update(f"{_WAKE} story", uid=555), _FakeContext(bot)))
+    assert len(tracked) == 1
+    assert "inbound rider wake:" in caplog.text
+    tick[0] += 5.1
+    assert loop._group_buffers[-100123].ready()
+    assert loop._group_buffers[-100123].flush() == (
+        f"[group:TestGroup from:Interviewer(555)] {_WAKE} story"
+    )
+
+
+def test_rider_without_wake_prefix_still_rides(tmp_path, monkeypatch):
+    from synapse_core.debounce import InboundBuffer
+
+    tick = [1000.0]
+    loop = _wake_loop(tmp_path, wake_ids=(), rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    loop._group_buffers[-100123] = InboundBuffer(clock=lambda: tick[0])
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(_bot_update("peer note", uid=555), _FakeContext(bot)))
+    tick[0] += 60.0
+    assert tracked == []
+    assert not loop._group_buffers[-100123].ready()
+    assert loop._bot_wake_streak == {}
+
+
+def test_rider_wake_skip_prefix_wins(tmp_path, monkeypatch):
+    loop = _wake_loop(
+        tmp_path, wake_ids=(), rider_ids=[555],
+        wake_prefixes=["💭"], skip_prefixes=[_WAKE],
+    )
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} story", uid=555), _FakeContext(bot)))
+    assert tracked == []
+    assert not loop._group_buffers.get(-100123)
+    assert loop._bot_wake_streak == {}
+
+
+def test_rider_wake_cap_turns_wake_into_rider(tmp_path, monkeypatch, caplog):
+    loop = _wake_loop(tmp_path, cap=2, wake_ids=(), rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+    with caplog.at_level("INFO", logger="synapse_tg.loop"):
+        for text in (f"{_WAKE} one", f"{_WAKE} two", f"{_WAKE} three"):
+            asyncio.run(loop.on_message(_bot_update(text, uid=555), ctx))
+    assert len(tracked) == 2
+    assert loop._bot_wake_streak[-100123] == 2
+    assert caplog.text.count("bot wake cap reached") == 1
+    assert loop._group_buffers[-100123].flush() == (
+        f"[group:TestGroup from:Interviewer(555)] {_WAKE} one\n"
+        f"[group:TestGroup from:Interviewer(555)] {_WAKE} two\n"
+        f"[group:TestGroup from:Interviewer(555)] {_WAKE} three"
+    )
+
+
+def test_human_message_resets_rider_wake_streak(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, cap=1, wake_ids=(), rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} first", uid=555), ctx))
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} second", uid=555), ctx))
+    assert len(tracked) == 1
+    human = _msg(text="just chatting", chat_type="group", chat_id=-100123, from_uid=1)
+    asyncio.run(loop.on_message(types.SimpleNamespace(message=human), ctx))
+    assert loop._bot_wake_streak[-100123] == 0
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} third", uid=555), ctx))
+    assert len(tracked) == 2
+
+
+def test_rider_wake_shares_streak_with_bot_wake_chat(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, cap=1, rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    ctx = _FakeContext(bot)
+    asyncio.run(loop.on_message(_bot_update("interviewer note"), ctx))
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} now", uid=555), ctx))
+    assert len(tracked) == 1
+    assert loop._bot_wake_streak[-100123] == 1
+
+
+def test_rider_wake_only_in_group_ids(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, wake_ids=(), rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(
+        _bot_update(f"{_WAKE} story", uid=555, chat_id=-100999), _FakeContext(bot)))
+    assert tracked == []
+    assert loop._group_buffers[-100999].flush() == (
+        f"[group:TestGroup from:Interviewer(555)] {_WAKE} story"
+    )
+
+
+def test_non_rider_bot_with_wake_prefix_still_dropped(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, wake_ids=(), rider_ids=[555], wake_prefixes=[_WAKE])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} story", uid=777), _FakeContext(bot)))
+    assert tracked == []
+    assert not loop._group_buffers
+    assert loop._bot_wake_streak == {}
+
+
+def test_empty_wake_prefixes_rider_rides_as_before(tmp_path, monkeypatch):
+    loop = _wake_loop(tmp_path, wake_ids=(), rider_ids=[555])
+    bot = _FakeBot()
+    loop._bot = bot
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    asyncio.run(loop.on_message(_bot_update(f"{_WAKE} story", uid=555), _FakeContext(bot)))
+    assert tracked == []
+    assert loop._bot_wake_streak == {}
+    assert loop._group_buffers[-100123].flush() == (
+        f"[group:TestGroup from:Interviewer(555)] {_WAKE} story"
+    )
