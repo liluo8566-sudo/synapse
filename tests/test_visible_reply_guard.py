@@ -369,7 +369,11 @@ def test_default_nudge_avoids_reasoning_terms():
 def test_default_nudge_says_pre_tool_text_was_not_delivered():
     text = DEFAULT_REPLY_GUARD_NUDGE.lower()
     assert "meant to send before a tool call" in text
-    assert "normally does reach them" in text
+    assert "cannot reach them twice" in text
+
+
+def test_default_nudge_has_no_hedge():
+    assert "normally" not in DEFAULT_REPLY_GUARD_NUDGE.lower()
 
 
 def test_no_nudge_states_the_unscoped_pre_tool_claim():
