@@ -56,7 +56,10 @@ Requires [marrow](https://github.com/Jaynechu/marrow) installed separately.
 - `[tg] thinking_skip_chat_ids` — chat ids where the 💭 thinking bubble is never sent; the reply still goes out. Default empty.
 - `[provider] reply_guard_nudge` — lost-reply guard (default on; empty string = off).
   When a turn ends with nothing visible after a reply was written into thinking
-  right before a tool call, a Stop hook makes the model write it out once. Register
+  right before a tool call, a Stop hook makes the model write it out once. If the turn
+  has visible text but that thinking is mostly non-ASCII (a draft, usually in the user's
+  language), the hook asks once for whatever the final message left out (fixed text, not
+  this key). Register
   `<venv>/bin/python -m synapse_core.hooks.visible_reply_guard` as a `Stop` hook in
   `~/.claude/settings.json`; it is a no-op outside bridge sessions.
 - Message effects and spoilers (private chat only, no config key): the model

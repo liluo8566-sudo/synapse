@@ -1,16 +1,15 @@
-"""Stop hook: keep a bridge turn from ending with nothing visible.
+"""Stop hook: keep a bridge turn from losing its reply.
 
 Bridge channels (tg, wx) deliver only text that survives HTML-comment
-stripping. The lost-reply shape: the model writes its reply into thinking
-blocks of an API message that also calls a tool, then the turn ends with a
-comment-only reply. The bridge sends nothing, and Claude Code's empty-turn
-nudge does not fire because the comment counts as text.
+stripping. The lost-reply shape: an API message with two or more thinking
+blocks, no text, and a tool call. A turn with that shape and no visible text
+is blocked once (DEFAULT_REPLY_GUARD_NUDGE) so the model writes its reply.
+A turn with visible text but a lost-reply message whose thinking is mostly
+non-ASCII (a draft, usually in the user's language) is blocked once
+(PARTIAL_REPLY_GUARD_NUDGE) so the final message covers what the draft held.
 
-This hook blocks such a Stop once, only when the turn shows that shape (an API
-message with two or more thinking blocks, no text, and a tool call) and no
-visible text. The model then writes its reply or ends the turn silently again
-(stop_hook_active then lets it end). Deliberate silence has no such shape and
-is left alone.
+stop_hook_active then lets the turn end. Deliberate silence and ordinary
+English reasoning have no such shape and are left alone.
 
 Active only when the bridge sets SYNAPSE_REPLY_GUARD_NUDGE (empty = off).
 Never blocks on error. Register as a Stop hook command:
@@ -37,6 +36,14 @@ DEFAULT_REPLY_GUARD_NUDGE = (
     "chose to say nothing this turn, end with just an HTML comment."
 )
 
+PARTIAL_REPLY_GUARD_NUDGE = (
+    "[bridge] Only your final message reached the user this turn. Text you wrote "
+    "before a tool call did not reach them, and HTML comments are stripped "
+    "before delivery. If that earlier text held something for them that your final "
+    "message does not cover, write it now as plain text. If your final message already "
+    "covers it, end with just an HTML comment."
+)
+
 _NUDGE_ENV = "SYNAPSE_REPLY_GUARD_NUDGE"
 _SKIP_ENV = "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES"
 
@@ -45,6 +52,7 @@ class _Turn(NamedTuple):
     prompt: str  # text of the user prompt that opened the turn
     texts: list[str]  # main-thread assistant text blocks after it, in order
     stranded: bool  # an API message in the turn has the lost-reply shape
+    stranded_draft: bool  # a lost-reply API message also has a draft-like thinking block
 
 
 def _lines_reverse(path: Path, chunk: int = 1 << 20) -> Iterator[bytes]:
@@ -115,11 +123,28 @@ def _is_stranded(shape: Counter) -> bool:
     return shape["thinking"] >= 2 and shape["text"] == 0 and shape["tool_use"] >= 1
 
 
+def _is_draft_like(block: dict[str, Any]) -> bool:
+    """A thinking block mostly in non-ASCII letters: a reply drafted in another
+    script (usually the user's language), not English reasoning."""
+    text = block.get("thinking") if block.get("type") == "thinking" else None
+    if not isinstance(text, str):
+        return False
+    wide = narrow = 0
+    for ch in text:
+        if ch.isalpha():
+            if ch.isascii():
+                narrow += 1
+            else:
+                wide += 1
+    return wide >= 20 and wide / (wide + narrow) >= 0.8
+
+
 def _scan_turn(path: Path) -> _Turn | None:
     """The current turn is every entry after the last real user prompt.
     None when no prompt is found or the transcript cannot be read."""
     chunks: list[list[str]] = []  # newest first
     shapes: dict[Any, Counter] = {}
+    drafts: set[Any] = set()  # API message keys holding a draft-like thinking block
     try:
         for entry in _entries_reverse(path):
             if entry.get("isMeta") or entry.get("isSidechain"):
@@ -127,14 +152,18 @@ def _scan_turn(path: Path) -> _Turn | None:
             if _is_user_prompt(entry):
                 texts = [t for chunk in reversed(chunks) for t in chunk]
                 stranded = any(_is_stranded(s) for s in shapes.values())
-                return _Turn(_prompt_text(entry), texts, stranded)
+                stranded_draft = any(_is_stranded(shapes[k]) for k in drafts)
+                return _Turn(_prompt_text(entry), texts, stranded, stranded_draft)
             if entry.get("type") == "assistant":
                 content = _content(entry)
                 chunks.append(_text_blocks(content))
-                shape = shapes.setdefault(_api_message_key(entry), Counter())
+                key = _api_message_key(entry)
+                shape = shapes.setdefault(key, Counter())
                 for block in content if isinstance(content, list) else []:
                     if isinstance(block, dict):
                         shape[block.get("type")] += 1
+                        if _is_draft_like(block):
+                            drafts.add(key)
     except OSError:
         return None
     return None
@@ -173,9 +202,11 @@ def decide(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, str]
     turn = _scan_turn(Path(path).expanduser())
     if turn is None or not turn.stranded or any(turn.prompt.startswith(p) for p in skip):
         return None
-    if _has_visible_text([*turn.texts, last]):
-        return None
-    return {"decision": "block", "reason": nudge}
+    if not _has_visible_text([*turn.texts, last]):
+        return {"decision": "block", "reason": nudge}
+    if turn.stranded_draft:
+        return {"decision": "block", "reason": PARTIAL_REPLY_GUARD_NUDGE}
+    return None
 
 
 def main() -> int:

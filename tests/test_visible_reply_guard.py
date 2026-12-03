@@ -8,11 +8,17 @@ from pathlib import Path
 import pytest
 
 from synapse_core.hooks import visible_reply_guard as guard
-from synapse_core.hooks.visible_reply_guard import DEFAULT_REPLY_GUARD_NUDGE, decide
+from synapse_core.hooks.visible_reply_guard import (
+    DEFAULT_REPLY_GUARD_NUDGE,
+    PARTIAL_REPLY_GUARD_NUDGE,
+    decide,
+)
 
 NUDGE = "TEST NUDGE"
 ENV = {"SYNAPSE_REPLY_GUARD_NUDGE": NUDGE}
 BLOCK = {"decision": "block", "reason": NUDGE}
+PARTIAL_BLOCK = {"decision": "block", "reason": PARTIAL_REPLY_GUARD_NUDGE}
+DRAFT_ZH = "晚饭我已经安排好了，等你回来一起吃，路上慢慢走，别着急赶路。"
 
 
 def _user(text: str, **extra) -> dict:
@@ -56,6 +62,15 @@ def _stranded(msg_id: str = "s1", **extra) -> list[dict]:
         _asst(_think("reply drafted here"), msg_id=msg_id, **extra),
         _asst(_think("more"), msg_id=msg_id, **extra),
         _asst(_tool_use(), msg_id=msg_id, **extra),
+    ]
+
+
+def _stranded_draft(msg_id: str = "s1") -> list[dict]:
+    """The lost-reply shape with the reply drafted in the user's language."""
+    return [
+        _asst(_think("planning in English"), msg_id=msg_id),
+        _asst(_think(DRAFT_ZH), msg_id=msg_id),
+        _asst(_tool_use(), msg_id=msg_id),
     ]
 
 
@@ -353,6 +368,119 @@ def test_default_nudge_avoids_reasoning_terms():
 
 def test_default_nudge_says_pre_tool_text_was_not_delivered():
     assert "before a tool call did not reach them" in DEFAULT_REPLY_GUARD_NUDGE.lower()
+
+
+def test_partial_nudge_avoids_reasoning_terms():
+    text = PARTIAL_REPLY_GUARD_NUDGE.lower()
+    for term in ("think", "reason", "repeat", "copy", "thinking", "resend"):
+        assert term not in text
+
+
+def test_draft_thinking_with_visible_text_blocks_with_partial_nudge(tmp_path):
+    entries = [
+        _user("hi"),
+        *_stranded_draft(),
+        _tool_result_user(),
+        _asst(_text("好的，我这就去。"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="好的，我这就去。"), ENV) == PARTIAL_BLOCK
+
+
+def test_english_thinking_with_visible_text_is_no_op(tmp_path):
+    entries = [_user("hi"), *_stranded(), _tool_result_user(), _asst(_text("好的"), msg_id="m2")]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="好的"), ENV) is None
+
+
+def test_few_cjk_words_quoted_in_english_thinking_is_no_op(tmp_path):
+    quoted = _think("The user wrote 晚饭 and 一起吃, so I keep it short and warm in English.")
+    entries = [
+        _user("hi"),
+        _asst(quoted, msg_id="s1"),
+        _asst(_think("more"), msg_id="s1"),
+        _asst(_tool_use(), msg_id="s1"),
+        _tool_result_user(),
+        _asst(_text("好的"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="好的"), ENV) is None
+
+
+def test_draft_thinking_outside_lost_shape_is_no_op(tmp_path):
+    entries = [
+        _user("hi"),
+        _asst(_think(DRAFT_ZH), msg_id="m1"),
+        _asst(_tool_use(), msg_id="m1"),
+        _tool_result_user(),
+        _asst(_text("好的"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="好的"), ENV) is None
+
+
+def test_draft_in_one_message_and_english_stranded_in_another_is_no_op(tmp_path):
+    entries = [
+        _user("hi"),
+        _asst(_think(DRAFT_ZH), msg_id="m1"),
+        _asst(_tool_use(), msg_id="m1"),
+        *_stranded(msg_id="s1"),
+        _tool_result_user(),
+        _asst(_text("好的"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="好的"), ENV) is None
+
+
+def test_draft_stranded_without_visible_text_uses_env_nudge(tmp_path):
+    entries = [
+        _user("hi"),
+        *_stranded_draft(),
+        _tool_result_user(),
+        _asst(_text("<!-- x -->"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    assert decide(_payload(path, last_assistant_message="<!-- x -->"), ENV) == BLOCK
+
+
+def test_partial_path_respects_stop_hook_active(tmp_path):
+    entries = [
+        _user("hi"),
+        *_stranded_draft(),
+        _tool_result_user(),
+        _asst(_text("好的"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    payload = _payload(path, stop_hook_active=True, last_assistant_message="好的")
+    assert decide(payload, ENV) is None
+
+
+def test_partial_path_respects_skip_prefix(tmp_path):
+    entries = [
+        _user("[群:Room from:A(1)] hi"),
+        *_stranded_draft(),
+        _tool_result_user(),
+        _asst(_text("好的"), msg_id="m2"),
+    ]
+    path = _transcript(tmp_path, entries)
+    env = {**ENV, "SYNAPSE_REPLY_GUARD_SKIP_PREFIXES": json.dumps(["[群:"])}
+    assert decide(_payload(path, last_assistant_message="好的"), env) is None
+
+
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [
+        (_think(DRAFT_ZH), True),
+        (_think("中" * 19), False),  # below the 20-letter floor
+        (_think("中" * 20), True),
+        (_think("中" * 30 + "abcdefghij"), False),  # ratio 0.75
+        (_think("中" * 32 + "abcdefgh"), True),  # ratio 0.8
+        (_think("English reasoning only"), False),
+        (_text(DRAFT_ZH), False),  # only thinking blocks count
+    ],
+)
+def test_draft_like_thresholds(block, expected):
+    assert guard._is_draft_like(block) is expected
 
 
 def _run_hook(stdin: str, env: dict[str, str]) -> subprocess.CompletedProcess:
