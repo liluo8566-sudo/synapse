@@ -367,7 +367,18 @@ def test_default_nudge_avoids_reasoning_terms():
 
 
 def test_default_nudge_says_pre_tool_text_was_not_delivered():
-    assert "before a tool call did not reach them" in DEFAULT_REPLY_GUARD_NUDGE.lower()
+    text = DEFAULT_REPLY_GUARD_NUDGE.lower()
+    assert "meant to send before a tool call" in text
+    assert "normally does reach them" in text
+
+
+def test_no_nudge_states_the_unscoped_pre_tool_claim():
+    for nudge in (DEFAULT_REPLY_GUARD_NUDGE, PARTIAL_REPLY_GUARD_NUDGE):
+        assert "before a tool call did not reach them" not in nudge.lower()
+
+
+def test_partial_nudge_says_visible_text_reached_user():
+    assert "your visible text this turn reached the user" in PARTIAL_REPLY_GUARD_NUDGE.lower()
 
 
 def test_partial_nudge_avoids_reasoning_terms():

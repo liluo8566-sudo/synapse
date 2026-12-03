@@ -30,18 +30,21 @@ from typing import Any, NamedTuple
 from synapse_core.text_filters import strip_html_comments
 
 DEFAULT_REPLY_GUARD_NUDGE = (
-    "[bridge] The user has received nothing from you this turn. Text written "
-    "before a tool call did not reach them either, and HTML comments are stripped "
-    "before delivery. Write your reply to the user now as plain text. Only if you "
-    "chose to say nothing this turn, end with just an HTML comment."
+    "[bridge] The user has received nothing from you this turn: no visible text "
+    "came out of it, including anything you meant to send before a tool call, and "
+    "HTML comments are stripped before delivery. Write your reply to the user now "
+    "as plain text. Only if you chose to say nothing this turn, end with just an "
+    "HTML comment. (Visible text written before a tool call normally does reach "
+    "them; this turn there was none.)"
 )
 
 PARTIAL_REPLY_GUARD_NUDGE = (
-    "[bridge] Only your final message reached the user this turn. Text you wrote "
-    "before a tool call did not reach them, and HTML comments are stripped "
-    "before delivery. If that earlier text held something for them that your final "
-    "message does not cover, write it now as plain text. If your final message already "
-    "covers it, end with just an HTML comment."
+    "[bridge] Your visible text this turn reached the user. Something you meant "
+    "for them before a tool call never became visible text, so it did not reach "
+    "them, and HTML comments are stripped before delivery. If that part held "
+    "something your visible text does not cover, write only the missing part now "
+    "as plain text. If your visible text already covers it, end with just an HTML "
+    "comment."
 )
 
 _NUDGE_ENV = "SYNAPSE_REPLY_GUARD_NUDGE"
