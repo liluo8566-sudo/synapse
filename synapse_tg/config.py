@@ -112,6 +112,9 @@ class TgConfig:
     group_rider_bot_ids: list = field(default_factory=list)
     # Rider text starting with any of these (after lstrip) is dropped, not buffered.
     group_rider_skip_prefixes: list = field(default_factory=list)
+    # Rider text starting with any of these wakes the assistant like an admitted
+    # group message, sharing the group_bot_wake_cap streak. Skip prefixes win.
+    group_rider_wake_prefixes: list = field(default_factory=list)
     # Group messages whose whole stripped text equals one of these are dropped
     # for any sender (e.g. another bot's button presses). Exact match, not prefix.
     group_skip_texts: list = field(default_factory=list)
@@ -353,6 +356,11 @@ def load_config(path: Path | None = None) -> TgConfig:
         if isinstance(grs, list):
             cfg.group_rider_skip_prefixes = [
                 x for x in grs if isinstance(x, str) and x
+            ]
+        grw = tg.get("group_rider_wake_prefixes")
+        if isinstance(grw, list):
+            cfg.group_rider_wake_prefixes = [
+                x for x in grw if isinstance(x, str) and x
             ]
         gst = tg.get("group_skip_texts")
         if isinstance(gst, list):
