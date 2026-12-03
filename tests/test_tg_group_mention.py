@@ -261,8 +261,8 @@ def test_chat_meta_group_custom_template():
 
 def test_chat_meta_private_custom_template():
     msg = _msg(chat_type="private")
-    meta = _chat_meta(msg, private_template="[私聊:霜霜] ")
-    assert meta == "[私聊:霜霜] "
+    meta = _chat_meta(msg, private_template="[私聊:user] ")
+    assert meta == "[私聊:user] "
 
 
 def test_chat_meta_private_default_is_empty():
@@ -1077,13 +1077,13 @@ def test_rider_bot_in_wake_chat_stays_rider(tmp_path, monkeypatch):
 # 14. Rider wake prefixes: a rider bot's prefixed text wakes the assistant
 # ---------------------------------------------------------------------------
 
-_WAKE = "💭 豆豆的小事"
+_WAKE = "💭 kid note"
 
 
 def test_config_parses_rider_wake_prefixes(tmp_path):
     p = tmp_path / "config.toml"
-    p.write_text('[tg]\ngroup_rider_wake_prefixes = ["💭 豆豆的小事", "", 7]\n', encoding="utf-8")
-    assert load_config(p).group_rider_wake_prefixes == ["💭 豆豆的小事"]
+    p.write_text('[tg]\ngroup_rider_wake_prefixes = ["💭 kid note", "", 7]\n', encoding="utf-8")
+    assert load_config(p).group_rider_wake_prefixes == ["💭 kid note"]
     assert TgConfig().group_rider_wake_prefixes == []
 
 
