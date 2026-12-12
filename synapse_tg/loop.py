@@ -40,6 +40,7 @@ from synapse_core.usage import save_snapshot_from_rate_limit_event
 
 from .media.inbound import (
     build_read_instruction,
+    download_tg_file,
     materialize_animation,
     materialize_document,
     materialize_photo,
@@ -56,6 +57,7 @@ from . import voice_ledger
 from .shell import _tzinfo
 from .split import pack_for_tg, split_for_tg_typed
 from . import tts as _tts
+from .stt import transcribe, voice_line
 from .typing_action import TypingAction
 
 if TYPE_CHECKING:
@@ -1579,12 +1581,13 @@ class TgLoop:
             logger.debug("buffered video: %s", path)
 
     async def on_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Recognise only a forwarded copy of one of OUR OWN TTS voice
-        messages — no speech-to-text, no handling of anyone else's voice
-        (hers included). "Ours" = a sent-voice ledger hit on file_unique_id
+        """Forwarded copies of OUR OWN TTS voice messages are buffered with
+        their ledger text. "Ours" = a sent-voice ledger hit on file_unique_id
         (covers hidden-sender forwards too), or a forward_origin that names
         this bot as the original sender (covers voices sent before the
-        ledger existed, falling back to a ledger lookup by origin date)."""
+        ledger existed, falling back to a ledger lookup by origin date).
+        Any other voice (hers included) goes to speech-to-text when [stt] is
+        effective (_buffer_transcribed_voice), otherwise it is dropped."""
         if update.message is None or not update.message.voice:
             return
         msg = update.message
@@ -1606,7 +1609,10 @@ class TgLoop:
                     self._voice_ledger_path, date=int(origin_date.timestamp())
                 )
         if entry is None and not bot_origin:
-            logger.debug("on_voice: not ours (chat=%s)", msg.chat_id)
+            if not self._cfg.stt_effective_enabled():
+                logger.debug("on_voice: not ours (chat=%s)", msg.chat_id)
+                return
+            await self._buffer_transcribed_voice(context.bot, msg, is_group)
             return
         self._track(context.bot, msg.chat_id, is_group=is_group, msg=msg)
         cmeta = _chat_meta(msg, self._cfg.group_meta_template, self._cfg.private_meta_template)
@@ -1632,6 +1638,33 @@ class TgLoop:
         body = f"{caption}\n{line}" if caption else line
         self._buf_for(msg.chat_id, is_group).add(f"{cmeta}{body}" if cmeta else body)
         logger.info("on_voice: matched (chat=%s, ledger_hit=%s)", msg.chat_id, entry is not None)
+
+    async def _buffer_transcribed_voice(self, bot: Bot, msg: Message, is_group: bool) -> None:
+        """Download an inbound voice message, transcribe it, buffer one line.
+        Awaited inline: PTB runs updates sequentially, so order is kept."""
+        self._track(bot, msg.chat_id, is_group=is_group, msg=msg)
+        duration = msg.voice.duration
+        audio: Path | None = None
+        text: str | None = None
+        try:
+            audio = await download_tg_file(
+                bot, msg.voice.file_id, self._cfg.data_dir / "media" / "Voices", ".ogg"
+            )
+        except Exception as e:
+            logger.warning("on_voice: download failed (chat=%s): %s", msg.chat_id, e)
+        if audio is not None:
+            t0 = time.monotonic()
+            text = await transcribe(audio, self._cfg.stt_command, self._cfg.stt_timeout)
+            status = "failed" if text is None else "success" if text else "empty"
+            logger.info(
+                "on_voice: stt (chat=%s, dur=%s, latency=%.2fs, %s)",
+                msg.chat_id, duration, time.monotonic() - t0, status,
+            )
+        cmeta = _chat_meta(msg, self._cfg.group_meta_template, self._cfg.private_meta_template)
+        caption = (msg.caption or "").strip()
+        line = voice_line(duration, text, audio)
+        body = f"{caption}\n{line}" if caption else line
+        self._buf_for(msg.chat_id, is_group).add(f"{cmeta}{body}" if cmeta else body)
 
     async def on_reaction(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Private-chat-only: she added/removed/swapped a reaction on some

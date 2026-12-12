@@ -235,9 +235,19 @@ class TgConfig:
     tts_model_id: str = "eleven_multilingual_v2"
     tts_output_format: str = "mp3_44100_128"
 
+    # STT ([stt] section). Inbound voice messages are transcribed by running
+    # stt_command; effective only when enabled AND a command is set.
+    stt_enabled: bool = False
+    stt_command: list[str] = field(default_factory=list)
+    stt_timeout: float = 30.0
+
     def tts_effective_enabled(self) -> bool:
         """TTS is active only when enabled AND api_key AND voice_id are all set."""
         return bool(self.tts_enabled and self.tts_api_key and self.tts_voice_id)
+
+    def stt_effective_enabled(self) -> bool:
+        """STT is active only when enabled AND a command is configured."""
+        return bool(self.stt_enabled and self.stt_command)
 
     def shell_socket_path(self) -> Path:
         return Path(self.shell_socket).expanduser()
@@ -601,5 +611,17 @@ def load_config(path: Path | None = None) -> TgConfig:
             val = tts.get(toml_key)
             if isinstance(val, str):
                 setattr(cfg, attr, val)
+
+    stt = data.get("stt") or {}
+    if isinstance(stt, dict):
+        en = stt.get("enabled")
+        if isinstance(en, bool):
+            cfg.stt_enabled = en
+        cmd = stt.get("command")
+        if isinstance(cmd, list) and all(isinstance(x, str) for x in cmd):
+            cfg.stt_command = list(cmd)
+        to = stt.get("timeout")
+        if isinstance(to, (int, float)) and not isinstance(to, bool) and to > 0:
+            cfg.stt_timeout = float(to)
 
     return cfg

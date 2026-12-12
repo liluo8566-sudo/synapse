@@ -191,6 +191,15 @@ thinking_translate_system_prompt = ""
 # Timeout (seconds) for the translation subprocess.
 thinking_translate_timeout = 120.0
 
+[stt]
+# Speech-to-text for inbound Telegram voice messages. Off unless enabled AND
+# command is set. The audio is saved as .ogg and the command is run once per
+# voice message: {input} = that file, {output_dir} = a fresh temp dir. The
+# transcript is the first *.txt the command writes there, else its stdout.
+# enabled = true
+# command = ["whisper", "{input}", "--model", "small", "--output_format", "txt", "--output_dir", "{output_dir}"]
+# timeout = 30.0
+
 [storage]
 # Runtime data directory. Default: ~/.config/synapse-{channel}/
 data_dir = ""

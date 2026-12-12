@@ -38,6 +38,12 @@ Requires [marrow](https://github.com/Jaynechu/marrow) installed separately.
 - `[bark] push_url` — optional: Bark device URL (https://github.com/Finb/Bark).
   When set, each assistant reply fires a push notification to the device.
   `icon` (image URL) and `max_chars` (body truncation, default 150) are optional.
+- `[stt]` — optional: speech-to-text for inbound Telegram voice messages (Telegram only).
+  Set `enabled = true` and `command`, an argv list where `{input}` is the downloaded
+  .ogg and `{output_dir}` a fresh temp dir; the transcript is the first `*.txt` the
+  command writes there, else its stdout. The transcript is buffered next to the audio
+  path. `timeout` (seconds, default 30) kills a slow run. Off by default; example in
+  `config.toml.example`.
 - `[tg] reaction_events` — inbound Telegram emoji reactions, private chat only
   (default true). When the user reacts to a message, the model gets a
   `[reaction +X -Y] on ...` line and may reply, react back, or stay silent.
