@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from telegram import Bot, Message, MessageOriginUser, ReactionTypeEmoji, Update
+from telegram import Bot, Message, MessageEntity, MessageOriginUser, ReactionTypeEmoji, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import ContextTypes
@@ -129,6 +129,20 @@ def _think_html(prefix: str, text: str) -> str:
     """Shared spoiler-blockquote wrapper for a thinking bubble, used by the
     initial send and the later in-place translation edit."""
     return f"<tg-spoiler><blockquote expandable>{prefix}{gfm_to_tg_html(text)}</blockquote></tg-spoiler>"
+
+
+def _is_thinking_bubble(reply: Message, bot_id: int | None, thinking_ids: set[int]) -> bool:
+    """True if `reply` is one of our thinking bubbles: its id was recorded as
+    thinking, or this bot sent it with an expandable blockquote (only
+    _think_html emits that; normal replies use a plain blockquote)."""
+    if reply.message_id in thinking_ids:
+        return True
+    if bot_id is None or reply.from_user is None or reply.from_user.id != bot_id:
+        return False
+    return any(
+        getattr(e, "type", None) == MessageEntity.EXPANDABLE_BLOCKQUOTE
+        for e in getattr(reply, "entities", None) or ()
+    )
 
 
 class _NullTyping:
@@ -398,6 +412,9 @@ class TgLoop:
         # 200/group); outbound reactions only — no inbound events in groups.
         self._private_msgs: collections.OrderedDict[int, str] = collections.OrderedDict()
         self._sent_msgs: collections.OrderedDict[int, str] = collections.OrderedDict()
+        # Subset of _sent_msgs keys that are thinking bubbles: reactions and
+        # quotes on them never reach the model.
+        self._thinking_msgs: set[int] = set()
         self._last_private_msg_id: int | None = None
         self._group_msgs: dict[int, collections.OrderedDict[int, str]] = {}
         self._last_group_msg_id: dict[int, int] = {}
@@ -1425,7 +1442,10 @@ class TgLoop:
             quote_prefix = ""
             reply = msg.reply_to_message
             if reply and reply.text:
-                quote_prefix = f'[quoting: "{reply.text[:80]}"]\n'
+                if _is_thinking_bubble(reply, context.bot.id, self._thinking_msgs):
+                    logger.info("quote on thinking dropped")
+                else:
+                    quote_prefix = f'[quoting: "{reply.text[:80]}"]\n'
             meta = _chat_meta(msg, self._cfg.group_meta_template, self._cfg.private_meta_template)
             full = f"{meta}{quote_prefix}{text}" if meta else f"{quote_prefix}{text}"
             self._group_buffers.setdefault(msg.chat_id, InboundBuffer()).add_rider(full)
@@ -1472,8 +1492,11 @@ class TgLoop:
         quote_prefix = ""
         reply = msg.reply_to_message
         if reply and reply.text:
-            quoted = reply.text[:80]
-            quote_prefix = f'[quoting: "{quoted}"]\n'
+            if _is_thinking_bubble(reply, context.bot.id, self._thinking_msgs):
+                logger.info("quote on thinking dropped")
+            else:
+                quoted = reply.text[:80]
+                quote_prefix = f'[quoting: "{quoted}"]\n'
         meta = _chat_meta(msg, self._cfg.group_meta_template, self._cfg.private_meta_template)
         full = f"{meta}{quote_prefix}{text}" if meta else f"{quote_prefix}{text}"
         # Route to per-origin buffer so private and group content never merge
@@ -1684,6 +1707,10 @@ class TgLoop:
             return
         if not self._is_owner(user.id):
             return
+        msg_id = mr.message_id
+        if msg_id in self._thinking_msgs:
+            logger.info("reaction on thinking dropped: message_id=%s", msg_id)
+            return
         # A reaction reaches the LLM like a message does: bind routing and
         # restart the shell's silence cycle. No msg= — must not touch
         # _last_private_msg_id (that stays the last typed/media message).
@@ -1691,7 +1718,6 @@ class TgLoop:
         added, removed = reactions.diff_reactions(mr.old_reaction, mr.new_reaction)
         if not added and not removed:
             return
-        msg_id = mr.message_id
         if msg_id in self._sent_msgs:
             on, summary = "mine", self._sent_msgs[msg_id]
         elif msg_id in self._private_msgs:
@@ -1800,8 +1826,11 @@ class TgLoop:
     ) -> None:
         """Remember one message we just sent as a reaction target."""
         self._sent_msgs[message_id] = reactions.outbound_sent_summary(kind, text, seq=seq)
+        if kind == "thinking":
+            self._thinking_msgs.add(message_id)
         if len(self._sent_msgs) > 300:
-            self._sent_msgs.popitem(last=False)
+            evicted, _ = self._sent_msgs.popitem(last=False)
+            self._thinking_msgs.discard(evicted)
 
     def _record_sent_safe(
         self, message_id: int, kind: str, text: str = "", *, seq: int | None = None
@@ -2279,6 +2308,7 @@ class TgLoop:
             try:
                 await bot.delete_message(chat_id=chat_id, message_id=extra_id)
                 self._sent_msgs.pop(extra_id, None)
+                self._thinking_msgs.discard(extra_id)
             except Exception as e:
                 logger.warning("thinking delete failed (message_id %s): %s", extra_id, e)
         for i in range(shared, n):

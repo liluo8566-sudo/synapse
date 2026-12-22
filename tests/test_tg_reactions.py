@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import types
 
-from telegram import ReactionTypeEmoji
+from telegram import MessageEntity, ReactionTypeEmoji
 from telegram.error import RetryAfter
 
 from synapse_tg import reactions
@@ -650,6 +650,36 @@ def test_on_reaction_no_change_buffers_nothing(tmp_path):
     assert len(loop._private_buffer) == 0
 
 
+def test_on_reaction_on_thinking_bubble_dropped_before_track(tmp_path, monkeypatch, caplog):
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(50, "thinking", "pondering")
+    tracked = []
+    monkeypatch.setattr(loop, "_track", lambda *a, **k: tracked.append(a))
+    update = _reaction_update(message_id=50, new=[_new_heart()])
+    with caplog.at_level("INFO", logger="synapse_tg.loop"):
+        asyncio.run(loop.on_reaction(update, _FakeCtx(_FakeBot())))
+    assert len(loop._private_buffer) == 0
+    assert tracked == []
+    assert "reaction on thinking dropped: message_id=50" in caplog.text
+
+
+def test_on_reaction_on_normal_bubble_still_buffered(tmp_path):
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(51, "text", "hi there")
+    update = _reaction_update(message_id=51, new=[_new_heart()])
+    asyncio.run(loop.on_reaction(update, _FakeCtx(_FakeBot())))
+    assert 'on your message: "hi there"' in loop._private_buffer.flush()
+
+
+def test_thinking_ids_pruned_with_sent_msgs_cap(tmp_path):
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(0, "thinking", "t")
+    for i in range(1, 301):
+        loop._record_sent(i, "text", f"m{i}")
+    assert 0 not in loop._sent_msgs
+    assert 0 not in loop._thinking_msgs
+
+
 # ── _deliver_reply: <react> application (mocked bot) ───────────────────────
 
 
@@ -1054,6 +1084,45 @@ def test_translate_thinking_in_place_extra_bubble_recorded(tmp_path, monkeypatch
     assert loop._sent_msgs[1] == "[thinking] bubble two"
 
 
+def _run_translation(loop, monkeypatch, sent_ids, bubbles):
+    async def fake_translate(*_a, **_kw):
+        return "translated"
+
+    monkeypatch.setattr("synapse_tg.loop.translate", fake_translate)
+    monkeypatch.setattr("synapse_tg.loop.pack_for_tg", lambda text: bubbles)
+    asyncio.run(loop._translate_thinking_in_place(_FakeBot(), 777, sent_ids, "original"))
+
+
+def test_thinking_id_still_dropped_after_in_place_edit(tmp_path, monkeypatch):
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(10, "thinking", "original")
+    _run_translation(loop, monkeypatch, [10], ["translated"])
+    assert 10 in loop._thinking_msgs
+    update = _reaction_update(message_id=10, new=[_new_heart()])
+    asyncio.run(loop.on_reaction(update, _FakeCtx(_FakeBot())))
+    assert len(loop._private_buffer) == 0
+
+
+def test_thinking_id_of_extra_translated_bubble_still_dropped(tmp_path, monkeypatch):
+    """Extra bubble sent fresh by the translation; _FakeBot numbers it 1."""
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(10, "thinking", "original")
+    _run_translation(loop, monkeypatch, [10], ["bubble one", "bubble two"])
+    assert 1 in loop._thinking_msgs
+    update = _reaction_update(message_id=1, new=[_new_heart()])
+    asyncio.run(loop.on_reaction(update, _FakeCtx(_FakeBot())))
+    assert len(loop._private_buffer) == 0
+
+
+def test_translation_deleted_extra_thinking_id_is_pruned(tmp_path, monkeypatch):
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(10, "thinking", "original")
+    loop._record_sent(11, "thinking", "original")
+    _run_translation(loop, monkeypatch, [10, 11], ["one bubble"])
+    assert 10 in loop._thinking_msgs
+    assert 11 not in loop._thinking_msgs
+
+
 # ── __main__: allowed_updates + MessageReactionHandler wiring ──────────────
 
 
@@ -1083,3 +1152,60 @@ def test_message_reaction_handler_registered_excluding_count_updates():
     assert "MessageReactionHandler(" in src
     assert "loop.on_reaction" in src
     assert "MessageReactionHandler.MESSAGE_REACTION_UPDATED" in src
+
+
+# ── quote-reply to a thinking bubble: prefix dropped, user text kept ─────────
+
+
+class _IdBot(_FakeBot):
+    id = 999
+
+
+_EXPANDABLE = [MessageEntity(MessageEntity.EXPANDABLE_BLOCKQUOTE, 0, 5)]
+_PLAIN_QUOTE = [MessageEntity(MessageEntity.BLOCKQUOTE, 0, 5)]
+
+
+def _quoted(*, message_id=77, text="pondering", from_id=999, entities=()):
+    return types.SimpleNamespace(
+        message_id=message_id,
+        text=text,
+        from_user=types.SimpleNamespace(id=from_id),
+        entities=list(entities),
+    )
+
+
+def _quote_update(reply, text="ok but why"):
+    msg = _priv_msg(message_id=90, text=text)
+    msg.reply_to_message = reply
+    return types.SimpleNamespace(message=msg)
+
+
+def _buffered_after_quote(loop, update) -> str:
+    asyncio.run(loop.on_message(update, _FakeCtx(_IdBot())))
+    return loop._private_buffer.flush()
+
+
+def test_quote_on_thinking_bubble_by_entity_drops_prefix(tmp_path):
+    loop = _owner_loop(tmp_path)
+    update = _quote_update(_quoted(entities=_EXPANDABLE))
+    assert _buffered_after_quote(loop, update) == "ok but why"
+
+
+def test_quote_on_thinking_bubble_by_recorded_id_drops_prefix(tmp_path):
+    loop = _owner_loop(tmp_path)
+    loop._record_sent(77, "thinking", "pondering")
+    update = _quote_update(_quoted(message_id=77, from_id=1))
+    assert _buffered_after_quote(loop, update) == "ok but why"
+
+
+def test_quote_on_normal_bot_bubble_keeps_prefix(tmp_path):
+    loop = _owner_loop(tmp_path)
+    update = _quote_update(_quoted(message_id=78, text="hello there", entities=_PLAIN_QUOTE))
+    assert _buffered_after_quote(loop, update) == '[quoting: "hello there"]\nok but why'
+
+
+def test_quote_expandable_from_owner_is_not_thinking(tmp_path):
+    """Expandable blockquote alone is not enough: the sender must be this bot."""
+    loop = _owner_loop(tmp_path)
+    update = _quote_update(_quoted(message_id=79, text="her words", from_id=1, entities=_EXPANDABLE))
+    assert _buffered_after_quote(loop, update) == '[quoting: "her words"]\nok but why'

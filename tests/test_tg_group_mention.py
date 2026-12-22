@@ -6,6 +6,8 @@ import asyncio
 import time
 import types
 
+from telegram import MessageEntity
+
 from synapse_tg.__main__ import _whitelist_filter
 from synapse_tg.config import TgConfig, load_config
 from synapse_tg.loop import TgLoop, _chat_meta, _passes_mention_gate
@@ -1227,4 +1229,49 @@ def test_empty_wake_prefixes_rider_rides_as_before(tmp_path, monkeypatch):
     assert loop._bot_wake_streak == {}
     assert loop._group_buffers[-100123].flush() == (
         f"[group:TestGroup from:Interviewer(555)] {_WAKE} story"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 15. Rider quote-reply: a thinking bubble's quote prefix is dropped, text kept
+# ---------------------------------------------------------------------------
+
+
+def _rider_quoting(reply):
+    rider = _msg(text="peer says more", chat_type="group", chat_id=-100123, from_uid=555)
+    rider.from_user.is_bot = True
+    rider.from_user.first_name = "Child"
+    rider.reply_to_message = reply
+    return types.SimpleNamespace(message=rider)
+
+
+def test_rider_quote_on_thinking_bubble_drops_prefix(tmp_path):
+    loop = _riders_loop(tmp_path)
+    bot = _FakeBot()
+    loop._bot = bot
+    reply = types.SimpleNamespace(
+        message_id=77,
+        text="pondering",
+        from_user=types.SimpleNamespace(id=999),
+        entities=[MessageEntity(MessageEntity.EXPANDABLE_BLOCKQUOTE, 0, 5)],
+    )
+    asyncio.run(loop.on_message(_rider_quoting(reply), _FakeContext(bot)))
+    assert loop._group_buffers[-100123].flush() == (
+        "[group:TestGroup from:Child(555)] peer says more"
+    )
+
+
+def test_rider_quote_on_normal_bubble_keeps_prefix(tmp_path):
+    loop = _riders_loop(tmp_path)
+    bot = _FakeBot()
+    loop._bot = bot
+    reply = types.SimpleNamespace(
+        message_id=78,
+        text="hello there",
+        from_user=types.SimpleNamespace(id=999),
+        entities=[MessageEntity(MessageEntity.BLOCKQUOTE, 0, 5)],
+    )
+    asyncio.run(loop.on_message(_rider_quoting(reply), _FakeContext(bot)))
+    assert loop._group_buffers[-100123].flush() == (
+        '[group:TestGroup from:Child(555)] [quoting: "hello there"]\npeer says more'
     )
