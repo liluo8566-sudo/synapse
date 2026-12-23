@@ -164,31 +164,22 @@ def test_info_status_usage_render_identical(cmd: str) -> None:
 # ── /model ────────────────────────────────────────────────────
 
 
-def test_model_alias_switch() -> None:
-    s = BridgeState(model="claude-opus-4-8[1m]", session_id="sid-abc")
+def test_model_full_id_switch() -> None:
+    s = BridgeState(model="claude-opus-4-8", session_id="sid-abc")
     reg, hooks, _ = _make(s)
-    verdict, reply = reg.dispatch("/model 4.7")
+    verdict, reply = reg.dispatch("/model claude-opus-4-7")
     assert verdict == "handled"
-    assert reply == "🤖(Opus 4.7 [1M])上线中..."
-    assert hooks.swap_calls == [("claude-opus-4-7[1m]", "sid-abc")]
-    assert s.model == "claude-opus-4-7[1m]"
+    assert reply == "🤖(Opus 4.7)上线中..."
+    assert hooks.swap_calls == [("claude-opus-4-7", "sid-abc")]
+    assert s.model == "claude-opus-4-7"
 
 
 def test_model_already_current_no_swap() -> None:
-    s = BridgeState(model="claude-opus-4-7[1m]", session_id="sid-x")
+    s = BridgeState(model="claude-opus-4-7", session_id="sid-x")
     reg, hooks, _ = _make(s)
-    verdict, reply = reg.dispatch("/model 4.7")
+    verdict, reply = reg.dispatch("/model claude-opus-4-7")
     assert verdict == "handled"
     assert reply == "🤖是我是我还是我！"
-    assert hooks.swap_calls == []
-
-
-def test_model_no_arg_returns_usage() -> None:
-    reg, hooks, _ = _make()
-    verdict, reply = reg.dispatch("/model")
-    assert verdict == "handled"
-    assert reply is not None
-    assert reply.startswith("查无此机")
     assert hooks.swap_calls == []
 
 
@@ -222,22 +213,31 @@ def test_model_switch_within_codex_keeps_thread_id() -> None:
     assert s.session_id == "thread-abc"
 
 
-def test_natural_alias_routes_as_model() -> None:
+def test_model_switch_from_codex_to_claude_drops_thread_id() -> None:
+    s = BridgeState(model="codex", session_id="thread-abc")
+    reg, hooks, _ = _make(s)
+    verdict, _ = reg.dispatch("/model claude-opus-5-6")
+    assert verdict == "handled"
+    assert hooks.swap_calls == [("claude-opus-5-6", None)]
+    assert s.model == "claude-opus-5-6"
+    assert s.session_id is None
+
+
+def test_model_codex_works_with_empty_catalog() -> None:
     s = BridgeState(model=None, session_id="sid-xyz")
     reg, hooks, _ = _make(s)
-    verdict, reply = reg.dispatch("4.7")
+    verdict, reply = reg.dispatch("/model CODEX")
     assert verdict == "handled"
-    assert reply == "🤖(Opus 4.7 [1M])上线中..."
-    assert hooks.swap_calls == [("claude-opus-4-7[1m]", "sid-xyz")]
-    assert s.model == "claude-opus-4-7[1m]"
+    assert reply == "🤖(Codex)上线中..."
+    assert hooks.swap_calls == [("codex", None)]
+    assert s.model == "codex"
 
 
-def test_natural_alias_case_insensitive() -> None:
-    s = BridgeState(model=None)
-    reg, hooks, _ = _make(s)
-    verdict, _ = reg.dispatch("SONNET")
-    assert verdict == "handled"
-    assert hooks.swap_calls == [("sonnet", None)]
+def test_bare_codex_word_is_chat_not_a_switch() -> None:
+    reg, hooks, s = _make(BridgeState(model="claude-opus-5-6"))
+    assert reg.dispatch("codex") == ("forward", None)
+    assert hooks.swap_calls == []
+    assert s.model == "claude-opus-5-6"
 
 
 # ── /clear ────────────────────────────────────────────────────
@@ -262,12 +262,12 @@ def test_clear_uses_configured_default_when_set() -> None:
     """clear_default_model still pins a fixed model when explicitly set."""
     s = BridgeState(model="claude-opus-4-7", session_id="sid-old")
     reg, hooks, _ = _make(s)
-    reg._ctx.clear_default_model = "claude-opus-4-6[1m]"
+    reg._ctx.clear_default_model = "claude-opus-4-6"
     verdict, reply = reg.dispatch("/clear")
     assert verdict == "handled"
-    assert "Opus 4.6 [1M]" in (reply or "")
-    assert hooks.swap_calls == [("claude-opus-4-6[1m]", None)]
-    assert s.model == "claude-opus-4-6[1m]"
+    assert "Opus 4.6" in (reply or "")
+    assert hooks.swap_calls == [("claude-opus-4-6", None)]
+    assert s.model == "claude-opus-4-6"
 
 
 def test_new_is_alias_for_clear() -> None:
@@ -314,7 +314,7 @@ def test_resume_preserves_effort() -> None:
         swap_provider=hooks.swap,
         close_provider=hooks.close,
         forget_session=hooks.forget,
-        resolve_resume_model=lambda _sid: "claude-opus-4-6[1m]",
+        resolve_resume_model=lambda _sid: "claude-opus-4-6",
     )
     Registry(ctx).dispatch("/resume abcdef1234567890")
     assert s.effort_level == "max"
@@ -571,7 +571,7 @@ def test_cwd_preset_digit_switches_and_clears(tmp_path, monkeypatch) -> None:
     persisted: list[int] = []
     reg, hooks, _ = _make(s)
     reg._ctx.persist_state = lambda: persisted.append(1)
-    reg._ctx.clear_default_model = "claude-opus-4-6[1m]"
+    reg._ctx.clear_default_model = "claude-opus-4-6"
     verdict, reply = reg.dispatch("/cwd 3")
     assert verdict == "handled"
     assert reply == "🚪任意门传送中: marrow"
@@ -580,10 +580,10 @@ def test_cwd_preset_digit_switches_and_clears(tmp_path, monkeypatch) -> None:
     # swap_provider called once with new model + None sid.
     # effort_level persists across /cwd (0614).
     assert s.session_id is None
-    assert s.model == "claude-opus-4-6[1m]"
+    assert s.model == "claude-opus-4-6"
     assert s.effort_level == "low"
     assert s.thinking_on is True
-    assert hooks.swap_calls == [("claude-opus-4-6[1m]", None)]
+    assert hooks.swap_calls == [("claude-opus-4-6", None)]
     assert hooks.forget_calls == 1
     assert hooks.close_calls == 1
     assert persisted  # persist_state fired at least once

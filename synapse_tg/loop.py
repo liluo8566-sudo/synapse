@@ -1406,6 +1406,11 @@ class TgLoop:
         ids = self._cfg.effective_allowed_user_ids()
         return int(from_uid) in ids
 
+    def _cancel_model_pick(self, msg) -> None:
+        """Media never reaches dispatch: an owner's media message closes the open /model menu."""
+        if self._is_owner(getattr(getattr(msg, "from_user", None), "id", None)):
+            self._registry.cancel_model_pick(msg.chat_id)
+
     async def on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message is None or update.message.text is None:
             return
@@ -1467,7 +1472,7 @@ class TgLoop:
             # message that feeds the LLM apart from one the registry only consumes.
             # Nothing inside dispatch reads the bot/chat_id _track binds. Both are
             # synchronous, so no other task can observe the gap.
-            action, ack = self._registry.dispatch(text)
+            action, ack = self._registry.dispatch(text, msg.chat_id)
             inject = self._registry.pending_rewrite
         self._track(context.bot, msg.chat_id,
                      count_activity=(action == "forward" or bool(inject)),
@@ -1525,6 +1530,7 @@ class TgLoop:
         is_group = msg.chat.type in ("group", "supergroup")
         if is_group and not self._check_group_gate(msg):
             return
+        self._cancel_model_pick(msg)
         self._track(context.bot, msg.chat_id, is_group=is_group, msg=msg)
         paths = await materialize_photo(context.bot, msg, self._cfg.data_dir)
         if paths:
@@ -1542,6 +1548,7 @@ class TgLoop:
         is_group = msg.chat.type in ("group", "supergroup")
         if is_group and not self._check_group_gate(msg):
             return
+        self._cancel_model_pick(msg)
         self._track(context.bot, msg.chat_id, is_group=is_group, msg=msg)
         path = await materialize_animation(context.bot, msg, self._cfg.data_dir)
         if path:
@@ -1559,6 +1566,7 @@ class TgLoop:
         is_group = msg.chat.type in ("group", "supergroup")
         if is_group and not self._check_group_gate(msg):
             return
+        self._cancel_model_pick(msg)
         self._track(context.bot, msg.chat_id, is_group=is_group, msg=msg)
         path = await materialize_document(context.bot, msg, self._cfg.data_dir)
         if path:
@@ -1576,6 +1584,7 @@ class TgLoop:
         is_group = msg.chat.type in ("group", "supergroup")
         if is_group and not self._check_group_gate(msg):
             return
+        self._cancel_model_pick(msg)
         self._track(context.bot, msg.chat_id, is_group=is_group, msg=msg)
         path = await materialize_sticker(context.bot, msg, self._cfg.data_dir)
         if path:
@@ -1593,6 +1602,7 @@ class TgLoop:
         is_group = msg.chat.type in ("group", "supergroup")
         if is_group and not self._check_group_gate(msg):
             return
+        self._cancel_model_pick(msg)
         self._track(context.bot, msg.chat_id, is_group=is_group, msg=msg)
         path = await materialize_video(context.bot, msg, self._cfg.data_dir)
         if path:
@@ -1617,6 +1627,7 @@ class TgLoop:
         is_group = msg.chat.type in ("group", "supergroup")
         if is_group and not self._check_group_gate(msg):
             return
+        self._cancel_model_pick(msg)
         entry = voice_ledger.lookup(
             self._voice_ledger_path, file_unique_id=msg.voice.file_unique_id
         )

@@ -40,6 +40,11 @@ class TgConfig:
     # Hard idle threshold used instead of idle_hard_s while a tool_use is
     # awaiting its tool_result (e.g. a long-running MCP tool call).
     tool_idle_hard_s: float = 1800.0
+    # /model menu: cc's model list. Seconds to wait for cc's answer, max age of
+    # the saved list, and seconds between staleness checks.
+    model_catalog_timeout_s: float = 20.0
+    model_catalog_max_age_s: float = 21600.0
+    model_catalog_check_s: float = 60.0
     # Per-turn OUTPUT token brake: interrupt a runaway turn instead of burning
     # quota. 0 or negative disables.
     turn_output_cap: int = 20000
@@ -482,6 +487,27 @@ def load_config(path: Path | None = None) -> TgConfig:
             and tool_hard > 0
         ):
             cfg.tool_idle_hard_s = float(tool_hard)
+        mc_timeout = provider.get("model_catalog_timeout_s")
+        if (
+            isinstance(mc_timeout, (int, float))
+            and not isinstance(mc_timeout, bool)
+            and mc_timeout > 0
+        ):
+            cfg.model_catalog_timeout_s = float(mc_timeout)
+        mc_max_age = provider.get("model_catalog_max_age_s")
+        if (
+            isinstance(mc_max_age, (int, float))
+            and not isinstance(mc_max_age, bool)
+            and mc_max_age > 0
+        ):
+            cfg.model_catalog_max_age_s = float(mc_max_age)
+        mc_check = provider.get("model_catalog_check_s")
+        if (
+            isinstance(mc_check, (int, float))
+            and not isinstance(mc_check, bool)
+            and mc_check > 0
+        ):
+            cfg.model_catalog_check_s = float(mc_check)
         cap = provider.get("turn_output_cap")
         if isinstance(cap, int) and not isinstance(cap, bool):
             cfg.turn_output_cap = cap

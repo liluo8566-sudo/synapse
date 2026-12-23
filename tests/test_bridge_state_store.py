@@ -6,6 +6,7 @@ survive bridge crashes; everything else stays session-scoped.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from synapse_core import bridge_state_store
@@ -26,7 +27,7 @@ def test_bridge_state_persist_roundtrip(tmp_path: Path) -> None:
             "thinking_on": True,
             "quote_on": True,
             # A /model switch is the new default — it must survive a restart.
-            "model": "claude-opus-4-6[1m]",
+            "model": "claude-opus-4-6",
             "session_id": "ignored",
         },
     )
@@ -35,9 +36,17 @@ def test_bridge_state_persist_roundtrip(tmp_path: Path) -> None:
         "effort_level": "high",
         "thinking_on": True,
         "quote_on": True,
-        "model": "claude-opus-4-6[1m]",
+        "model": "claude-opus-4-6",
         "session_id": "ignored",
     }
+
+
+def test_bridge_state_load_keeps_codex_model(tmp_path: Path) -> None:
+    p = tmp_path / "bridge_state.json"
+    p.write_text(json.dumps({"model": "codex", "model_resolved": {"codex": "codex"}}))
+    loaded = bridge_state_store.load(p)
+    assert loaded["model"] == "codex"
+    assert loaded["model_resolved"] == {"codex": "codex"}
 
 
 def test_bridge_state_load_missing_returns_empty(tmp_path: Path) -> None:
