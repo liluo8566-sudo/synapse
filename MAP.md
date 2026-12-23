@@ -10,7 +10,7 @@
 [wx] WX ──▶ ILink.poll_messages (HTTP poll)   ─┤
                                                 ▼
          InboundBuffer (5s quiet / 10s hold) ──▶ time_anchor ──▶ MainLoop.tick
-                                                  Registry (slash/alias/mm±) ─┬─ handler
+                                                  Registry (slash/digit/mm±) ─┬─ handler
                                                   forward ──▶ Provider.send ──┘
                                                   cc subprocess (stream-json, MARROW_BRIDGE=1)
 [tg] bot.send_* ◀── split_for_tg ◀───────┐
@@ -37,10 +37,10 @@ Runtimes: bridge (launchd, single process) · cc subprocess (persistent, swap = 
 - alerts.py — AlertSink: file-per-alert + optional mw add-alert.
 - usage.py — cc /usage scrape for /info display.
 - providers/base.py — Provider interface. providers/cc.py — stream-json subprocess. providers/mock.py — test double.
-- commands/registry.py — dispatch hub: slash → digit → mm± → alias → forward.
+- commands/registry.py — dispatch hub: slash → digit → mm± → forward.
 - commands/handlers.py — CommandContext closures (swap/close/forget/respawn/replay/audit).
 - commands/messages.py — t(key, style) cn/en ack pairs. Only path for user-facing acks.
-- commands/aliases.py — MODEL_ALIASES (5/fable/opus/sonnet/haiku).
+- commands/model_menu.py — /model menu (newest opus/fable/sonnet); model_catalog.py asks cc for its list, model_ids.py names/normalises ids.
 - commands/marrow_audit.py — mm-/mm+ direct sqlite to marrow.db.
 - shell_state.py — per-shell cortex ledger `<state_dir>/<shell>.json` (flock + atomic replace). Protocol shared with marrow/cortex, code never imported across repos. `last_user_ts` = idle basis (machine rounds reset it); `last_real_user_ts` = inbound-message-only presence stamp, read by tg shell.py's idle source line ("last message HH:MM").
 - breaker.py — circuit breaker, bridge side (§9.1).
